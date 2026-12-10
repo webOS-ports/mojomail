@@ -267,6 +267,12 @@ void SocketConnection::ConnectError(const GError*  /*error*/)
 	m_connectedSignal.fire(&exc);
 }
 
+bool SocketConnection::TimedOut() const
+{
+	return m_channel != NULL
+			&& PmSockGetLastError(reinterpret_cast<PmSockIOChannel*>(m_channel)) == PSL_ERR_TIMEDOUT;
+}
+
 void SocketConnection::SetException(const std::exception&  /*e*/)
 {
 	// Note: this should only get called after a failed read/write

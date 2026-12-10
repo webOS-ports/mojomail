@@ -181,3 +181,46 @@ TEST(SocketConnectionTest, LeavesKeepAliveOffUnlessAsked)
 
 	connection->Shutdown();
 }
+
+TEST(SocketConnectionTest, ACloseByThePeerIsNotATimeout)
+{
+	// A server that drops the connection resets or closes it; only a keepalive
+	// or retransmission that gets no answer at all times out (ETIMEDOUT).
+	Listener listener;
+	ASSERT_GT(listener.m_port, 0);
+
+	MojRefCountedPtr<SocketConnection> connection = SocketConnection::CreateSocket("127.0.0.1", listener.m_port, false);
+	ASSERT_TRUE(connection.get());
+
+	MojRefCountedPtr<ConnectWaiter> waiter(new ConnectWaiter);
+	ConnectAndWait(*connection, *waiter);
+	EXPECT_FALSE(connection->TimedOut());
+
+	// The server's end resets the connection
+	int server = accept(listener.m_fd, NULL, NULL);
+	ASSERT_GE(server, 0);
+	struct linger reset = {1, 0};
+	ASSERT_EQ(0, setsockopt(server, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)));
+	close(server);
+
+	bool failed = false;
+	gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while(!failed && g_get_monotonic_time() < deadline) {
+		char buf[16];
+		bool eof = false;
+		try {
+			connection->Read(buf, sizeof(buf), eof);
+		} catch(const std::exception&) {
+			failed = true;
+		}
+		if(eof) {
+			failed = true;
+		} else if(!g_main_context_iteration(NULL, FALSE)) {
+			g_usleep(1000);
+		}
+	}
+	ASSERT_TRUE(failed) << "the read did not see the reset";
+	EXPECT_FALSE(connection->TimedOut());
+
+	connection->Shutdown();
+}

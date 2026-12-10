@@ -85,6 +85,13 @@ public:
 
 	void Status(MojObject& status) const override;
 
+	/**
+	 * Whether the last read or write failed because the connection timed out
+	 * (ETIMEDOUT: the TCP keepalive or a retransmission got no answer). The
+	 * way to the server died; the server did not close the connection.
+	 */
+	virtual bool TimedOut() const;
+
 protected:
 	SocketConnection(GIOChannel* channel, bool useSsl);
 	
