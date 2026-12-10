@@ -309,7 +309,7 @@ MojErr AsyncEmailParser::FileCacheInsertResponse(MojObject& response, MojErr err
 		// Extract preview text
 		if (m_previewTextSize > 0) {
 			if (!CurrentPart().IsAttachment()) {
-				m_previewTextExtractorOutputStream.reset(new PreviewTextExtractorOutputStream(m_outputStream, 8192));
+				m_previewTextExtractorOutputStream.reset(new PreviewTextExtractorOutputStream(m_outputStream, PreviewTextGenerator::SOURCE_SIZE));
 				m_outputStream = m_previewTextExtractorOutputStream;
 			}
 		}

@@ -28,11 +28,34 @@
 
 using namespace std;
 
-#define BLOCK_TAG(x) "<[[:space:]]*" x "[^>]*>.*?<[[:space:]]*/" x "[[:space:]]*>"
+// The preview is made from the start of the body only, so a block can be cut
+// off before it closes: newsletters often carry more CSS in their <head> than
+// the whole buffer holds. A block that does not close runs to the end of the
+// text (\z); otherwise its contents, CSS mostly, became the preview.
+// The \b keeps <header> (HTML5) from being taken for <head>.
+#define BLOCK_TAG(x) "<[[:space:]]*" x "\\b[^>]*>.*?(?:<[[:space:]]*/" x "[[:space:]]*>|\\z)"
+// The head also ends where the body starts, as it does in a browser: some
+// mailers put the whole <body> inside <head> and close the head at the end.
+#define HEAD_TAG "<[[:space:]]*head\\b[^>]*>.*?(?:<[[:space:]]*/head[[:space:]]*>|(?=<[[:space:]]*body\\b)|\\z)"
 
-boost::regex headerTagRegex(BLOCK_TAG("style") "|" BLOCK_TAG("head") "|" BLOCK_TAG("script"), boost::regex::icase);
+// Comments go first: they can hold '<' and '>' that would break the tag
+// stripping below, CSS hidden from old clients, and Outlook's conditional
+// comments with their <xml> (<o:PixelsPerInch>96</o:PixelsPerInch> left a
+// "96" in front of many previews).
+boost::regex commentRegex("<!--.*?(?:-->|\\z)");
+boost::regex headerTagRegex(BLOCK_TAG("style") "|" HEAD_TAG "|" BLOCK_TAG("script") "|" BLOCK_TAG("title"), boost::regex::icase);
 boost::regex htmlTagRegex("<[^<][^<>]*(>|$)|&nbsp;", boost::regex::icase);
 boost::regex whitespaceRegex("\\s+");
+// Newsletters pad the text a mail client shows as its preview with characters
+// that print as nothing, so that the rest of the mail is pushed out of it:
+// U+034F, U+200B-U+200D, U+2060, U+FEFF and U+00AD are dropped (in UTF-8).
+// The preview filled up with them and showed one short line.
+boost::regex invisibleRegex("\xCD\x8F|\xE2\x80[\x8B-\x8D]|\xE2\x81\xA0|\xEF\xBB\xBF|\xC2\xAD");
+// The no-break, figure, thin and other fixed-width spaces of that padding
+// (U+00A0, U+2000-U+200A, U+202F, U+3000) and the blanks it is also made of
+// (U+2800, the empty Braille pattern; U+3164, the Hangul filler) are spaces,
+// so they collapse.
+boost::regex spaceRegex("\xC2\xA0|\xE2\x80[\x80-\x8A]|\xE2\x80\xAF|\xE3\x80\x80|\xE2\xA0\x80|\xE3\x85\xA4");
 boost::regex entityRegex("&[^;]+;");
 
 string PreviewTextGenerator::GeneratePreviewText(const string& text, size_t maxLength, bool html)
@@ -42,8 +65,9 @@ string PreviewTextGenerator::GeneratePreviewText(const string& text, size_t maxL
 	if(html) {
 		boost::smatch m;
 
-		// strip header, script, and style tags
-		temp = boost::regex_replace(temp, headerTagRegex, "");
+		// strip comments, then header, script, style and title blocks
+		temp = boost::regex_replace(temp, commentRegex, " ");
+		temp = boost::regex_replace(temp, headerTagRegex, " ");
 
 		// strip html tags
 		temp = boost::regex_replace(temp, htmlTagRegex, " ");
@@ -54,7 +78,9 @@ string PreviewTextGenerator::GeneratePreviewText(const string& text, size_t maxL
 		temp = ReplaceEntities(temp);
 	}
 
-	// cleanup whitespace
+	// cleanup whitespace, the invisible kind too
+	temp = boost::regex_replace(temp, invisibleRegex, "");
+	temp = boost::regex_replace(temp, spaceRegex, " ");
 	temp = boost::regex_replace(temp, whitespaceRegex, " ");
 
 	boost::trim(temp);

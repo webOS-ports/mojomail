@@ -39,7 +39,7 @@
 #include "exceptions/ExceptionUtils.h"
 #include "util/StringUtils.h"
 
-const size_t FetchPartCommand::PREVIEW_BUFFER_SIZE = 8192;
+const size_t FetchPartCommand::PREVIEW_BUFFER_SIZE = PreviewTextGenerator::SOURCE_SIZE;
 const size_t FetchPartCommand::PREVIEW_TEXT_LENGTH = 128;
 
 const int FetchPartCommand::FETCH_PROGRESS_TIMEOUT = 120; // 2 minutes with no updates
