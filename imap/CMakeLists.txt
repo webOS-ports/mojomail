@@ -77,7 +77,9 @@ set(EMAILCOMMON_BUILD_DIR "" CACHE PATH
 if(EMAILCOMMON_BUILD_DIR)
     set(EMAILCOMMON_INCLUDE_DIRS ${PROJECT_SOURCE_DIR}/../common/include/public/email-common)
     set(EMAILCOMMON_CFLAGS "")
-    set(EMAILCOMMON_LDFLAGS -L${EMAILCOMMON_BUILD_DIR} -lemail-common)
+    # By its path: as -L/-l, the sysroot's -L (which comes first) won and
+    # the installed libemail-common was linked instead of this one
+    set(EMAILCOMMON_LDFLAGS ${EMAILCOMMON_BUILD_DIR}/libemail-common.so)
 endif()
 include_directories(${EMAILCOMMON_INCLUDE_DIRS})
 webos_add_compiler_flags(ALL ${EMAILCOMMON_CFLAGS})
