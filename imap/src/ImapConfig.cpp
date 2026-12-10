@@ -28,6 +28,16 @@ const int ImapConfig::DEFAULT_CONNECT_TIMEOUT = 20; // 20 seconds
 const int ImapConfig::DEFAULT_SESSION_KEEPALIVE = 50; // 50 seconds
 const int ImapConfig::DEFAULT_NUM_AUTODOWNLOAD_BODIES = 1000; // 1000 email bodies
 
+// A push (IDLE) connection is quiet for up to 29 minutes, and routers on the
+// way may forget it long before that without telling either end: on a Q25 on
+// Wi-Fi, Gmail connections died silently after 225 and 248 seconds. A probe
+// after 2 minutes idle stays under that, and a dead connection is noticed
+// within 2 + 3 * 0.5 minutes instead of at the next IDLE refresh. When idle,
+// that is one empty packet each way per connection every 2 minutes.
+const int ImapConfig::DEFAULT_SOCKET_KEEPALIVE_IDLE = 120; // 2 minutes
+const int ImapConfig::DEFAULT_SOCKET_KEEPALIVE_INTERVAL = 30; // 30 seconds
+const int ImapConfig::DEFAULT_SOCKET_KEEPALIVE_COUNT = 3;
+
 ImapConfig ImapConfig::s_instance;
 
 ImapConfig::ImapConfig()
@@ -41,7 +51,10 @@ ImapConfig::ImapConfig()
   m_enableCompress(true),
   m_sessionKeepAlive(DEFAULT_SESSION_KEEPALIVE),
   m_keepAliveForSync(false),
-  m_numAutoDownloadBodies(DEFAULT_NUM_AUTODOWNLOAD_BODIES)
+  m_numAutoDownloadBodies(DEFAULT_NUM_AUTODOWNLOAD_BODIES),
+  m_socketKeepAliveIdle(DEFAULT_SOCKET_KEEPALIVE_IDLE),
+  m_socketKeepAliveInterval(DEFAULT_SOCKET_KEEPALIVE_INTERVAL),
+  m_socketKeepAliveCount(DEFAULT_SOCKET_KEEPALIVE_COUNT)
 {
 }
 
@@ -87,6 +100,9 @@ MojErr ImapConfig::ParseConfig(const MojObject& conf)
 	GetOptionalBool(conf, "keepAliveForSync", m_keepAliveForSync);
 	GetOptionalBool(conf, "cleanDisconnect", m_cleanDisconnect);
 	GetOptionalBool(conf, "enableCompress", m_enableCompress);
+	GetOptionalInt(conf, "socketKeepAliveIdle", m_socketKeepAliveIdle, 0, 60 * 60);
+	GetOptionalInt(conf, "socketKeepAliveInterval", m_socketKeepAliveInterval, 1, 5 * 60);
+	GetOptionalInt(conf, "socketKeepAliveCount", m_socketKeepAliveCount, 1, 20);
 
 	return MojErrNone;
 }

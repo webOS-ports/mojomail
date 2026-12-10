@@ -246,7 +246,10 @@ void GIOChannelWrapper::Shutdown()
 void GIOChannelWrapper::ShutdownChannel()
 {
 	if(m_channel && !m_closed) {
-		fprintf(stderr, "* Shutting down channel %d\n", GetFD());
+		// The channel, not GetFD(): this also runs from the destructor, where
+		// the virtual GetFD() is this class's, which for a palmsocket
+		// channel is not its descriptor (SocketConnection::GetFD)
+		fprintf(stderr, "* Shutting down channel %p\n", static_cast<void*>(m_channel));
 	}
 
 	if(m_watchReadId) {
