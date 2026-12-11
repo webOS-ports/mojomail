@@ -44,6 +44,7 @@ public:
 private:
 	typedef MojReactorApp<MojGmainReactor> Base;
 
+	MojErr configure(const MojObject& conf) override;
 	MojErr handleArgs(const StringVec& args) override;
 	MojErr displayUsage() override;
 

@@ -16,6 +16,7 @@
 //
 // LICENSE@@@
 
+#include "core/MojLogEngine.h"
 #include "PopConfig.h"
 #include "PopMain.h"
 
@@ -93,6 +94,23 @@ MojErr PopMain::close()
 void PopMain::Shutdown()
 {
 	s_instance->shutdown();
+}
+
+MojErr PopMain::configure(const MojObject& conf)
+{
+	MojErr err = Base::configure(conf);
+	MojErrCheck(err);
+
+	// The "log" section of the -c config (the levels in the .service file) is
+	// applied here: db8's MojApp::configure no longer passes it on to the log
+	// engine, so every logger stayed at notice and nothing at info was logged.
+	// Only when there is one: a reconfigure without it would reset the levels.
+	if(conf.contains(_T("log"))) {
+		err = MojLogEngine::instance()->configure(conf, name().data());
+		MojErrCheck(err);
+	}
+
+	return MojErrNone;
 }
 
 MojErr PopMain::handleArgs(const StringVec& args)

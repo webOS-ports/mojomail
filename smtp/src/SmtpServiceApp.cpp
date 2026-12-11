@@ -16,6 +16,7 @@
 //
 // LICENSE@@@
 
+#include "core/MojLogEngine.h"
 #include "SmtpCommon.h"
 #include "SmtpServiceApp.h"
 #include "db/MojDbClient.h"
@@ -64,6 +65,15 @@ MojErr SmtpServiceApp::configure(const MojObject& conf)
 	MojErr err;
 	err = MojServiceApp::configure(conf);
 	MojErrCheck(err);
+
+	// The "log" section of the -c config (the levels in the .service file) is
+	// applied here: db8's MojApp::configure no longer passes it on to the log
+	// engine, so every logger stayed at notice and nothing at info was logged.
+	// Only when there is one: a reconfigure without it would reset the levels.
+	if(conf.contains(_T("log"))) {
+		err = MojLogEngine::instance()->configure(conf, name().data());
+		MojErrCheck(err);
+	}
 
 	err = SmtpConfig::GetConfig().ParseConfig(conf);
 	MojErrCheck(err);
