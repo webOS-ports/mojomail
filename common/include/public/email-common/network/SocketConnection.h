@@ -41,6 +41,20 @@ public:
 	virtual void SetConnectTimeout(int seconds);
 
 	/**
+	 * Turn on TCP keepalive once connected. After idleSeconds without
+	 * traffic the kernel sends a probe every intervalSeconds, and gives the
+	 * connection up after count unanswered probes; the next read or write on
+	 * it then fails. Each probe is an empty packet the server's TCP answers.
+	 *
+	 * This is what notices a connection that a NAT router or the network
+	 * dropped without telling either end, e.g. one waiting in IMAP IDLE,
+	 * and the probes keep it from looking idle to such routers.
+	 *
+	 * @param idleSeconds	0 leaves keepalive off (the default)
+	 */
+	virtual void SetKeepAlive(int idleSeconds, int intervalSeconds, int count);
+
+	/**
 	 * Connect to the server. Slot will be called after successfully connecting, or on error.
 	 */
 	virtual void Connect(ConnectedSignal::SlotRef connectedSlot);
@@ -71,11 +85,19 @@ public:
 
 	void Status(MojObject& status) const override;
 
+	/**
+	 * Whether the last read or write failed because the connection timed out
+	 * (ETIMEDOUT: the TCP keepalive or a retransmission got no answer). The
+	 * way to the server died; the server did not close the connection.
+	 */
+	virtual bool TimedOut() const;
+
 protected:
 	SocketConnection(GIOChannel* channel, bool useSsl);
 	
 	static gboolean SocketConnectCb(GIOChannel* channel, gpointer data, const GError* error);
 	virtual void Connected();
+	virtual void EnableKeepAlive();
 	virtual void ConnectError(const GError* error);
 	virtual void ConnectTimeout();
 	
@@ -84,6 +106,10 @@ protected:
 	virtual void TLSError(const GError* error);
 
 	virtual std::string DescribeLocalSocket() const;
+
+	// The palmsocket channel's own descriptor: it is not a GLib unix channel,
+	// so g_io_channel_unix_get_fd() would read other data.
+	int GetFD() const override;
 
 	void SetException(const std::exception& e) override;
 
@@ -95,6 +121,10 @@ protected:
 	
 	int							m_connectTimeout;
 	Timer<SocketConnection>		m_connectTimer;
+
+	int				m_keepAliveIdle;
+	int				m_keepAliveInterval;
+	int				m_keepAliveCount;
 
 	InputStreamPtr		m_inputStream;
 	OutputStreamPtr		m_outputStream;

@@ -475,6 +475,10 @@ protected:
 	time_t									m_enteredStateTime;
 	time_t									m_idleStartTime;
 
+	// The IDLE connection died of a timeout (IdleError), not of the server
+	// closing it: that says nothing about how long the server allows
+	bool									m_idleTimedOut;
+
 	// Total time we've been able to idle/push since connecting
 	int										m_sessionPushDuration;
 

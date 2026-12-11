@@ -52,7 +52,7 @@ public:
 	const InputStreamPtr&		GetInputStream() override;
 	const OutputStreamPtr&		GetOutputStream() override;
 	
-	int GetFD() const;
+	virtual int GetFD() const;
 	virtual void Status(MojObject& status) const;
 
 protected:

@@ -101,6 +101,7 @@ ImapSession::ImapSession(const MojRefCountedPtr<ImapClient>& client, MojLogger& 
   m_pushRetryCount(0),
   m_enteredStateTime(0),
   m_idleStartTime(0),
+  m_idleTimedOut(false),
   m_sessionPushDuration(0),
   m_networkStatusSlot(this, &ImapSession::NetworkStatusAvailable),
   m_closedSlot(this, &ImapSession::ConnectionClosed),
@@ -1186,6 +1187,9 @@ void ImapSession::IdleError(const std::exception& e, bool  /*fatal*/)
 {
 	MojLogError(m_log, "error while in idle: %s", e.what());
 
+	// Asked before Disconnect, which lets go of the connection
+	m_idleTimedOut = m_connection.get() && m_connection->TimedOut();
+
 	if(m_state == State_Idling || m_state == State_PreparingToIdle) {
 		SetState(State_Disconnecting);
 		Disconnect();
@@ -1199,6 +1203,9 @@ void ImapSession::IdleDone()
 
 	IdleMode previousIdleMode = m_idleMode;
 	m_idleMode = IdleMode_None;
+
+	bool timedOut = m_idleTimedOut;
+	m_idleTimedOut = false;
 
 	// Reset time so we don't have stale values
 	m_idleStartTime = 0;
@@ -1226,8 +1233,13 @@ void ImapSession::IdleDone()
 		if(m_state == State_Disconnecting || m_state == State_Cleanup) {
 			MojLogWarning(m_log, "push connection died after %d seconds (%.1f minutes total this session)", lastPushDuration, float(m_sessionPushDuration)/60);
 
-			// Some servers drop a quiet connection long before the 29-minute IDLE refresh
-			if(previousIdleMode == IdleMode_IDLE && m_idleLimit.IdleDropped(lastPushDuration)) {
+			// Some servers drop a quiet connection long before the 29-minute IDLE refresh.
+			// A connection that timed out did not get dropped: the TCP keepalive
+			// found the way to the server gone (the phone moved from mobile data
+			// to wifi, say), after its own idle time and probes.
+			if(previousIdleMode == IdleMode_IDLE && timedOut) {
+				MojLogInfo(m_log, "push connection timed out; not taken as the server's IDLE limit");
+			} else if(previousIdleMode == IdleMode_IDLE && m_idleLimit.IdleDropped(lastPushDuration)) {
 				MojLogNotice(m_log, "server drops IDLE after about %d seconds; refreshing IDLE every %d seconds",
 						m_idleLimit.GetLimit(), m_idleLimit.GetRefreshSeconds());
 

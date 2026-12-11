@@ -55,11 +55,15 @@ void ConnectCommand::RunImpl()
 		m_connection = SocketConnection::CreateSocket(hostname.c_str(), port,
 				(encryption == ImapLoginSettings::Encrypt_SSL), m_bindAddress);
 
-		int connectTimeout = ImapConfig::GetConfig().GetConnectTimeout();
+		const ImapConfig& config = ImapConfig::GetConfig();
+		int connectTimeout = config.GetConnectTimeout();
 
 		if(connectTimeout) {
 			m_connection->SetConnectTimeout(connectTimeout);
 		}
+
+		m_connection->SetKeepAlive(config.GetSocketKeepAliveIdle(),
+				config.GetSocketKeepAliveInterval(), config.GetSocketKeepAliveCount());
 
 		m_connection->Connect(m_connectedSlot);
 	} catch(const exception& e) {

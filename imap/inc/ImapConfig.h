@@ -70,12 +70,24 @@ public:
 	int GetNumAutoDownloadBodies() const { return m_numAutoDownloadBodies; }
 	void SetNumAutoDownloadBodies(int num) { m_numAutoDownloadBodies = num; }
 
+	int GetSocketKeepAliveIdle() const { return m_socketKeepAliveIdle; }
+	void SetSocketKeepAliveIdle(int seconds) { m_socketKeepAliveIdle = seconds; }
+
+	int GetSocketKeepAliveInterval() const { return m_socketKeepAliveInterval; }
+	void SetSocketKeepAliveInterval(int seconds) { m_socketKeepAliveInterval = seconds; }
+
+	int GetSocketKeepAliveCount() const { return m_socketKeepAliveCount; }
+	void SetSocketKeepAliveCount(int count) { m_socketKeepAliveCount = count; }
+
 	static const int DEFAULT_INACTIVITY_TIMEOUT;
 	static const int DEFAULT_HEADER_BATCH_SIZE;
 	static const int DEFAULT_MAX_EMAILS;
 	static const int DEFAULT_CONNECT_TIMEOUT;
 	static const int DEFAULT_SESSION_KEEPALIVE;
 	static const int DEFAULT_NUM_AUTODOWNLOAD_BODIES;
+	static const int DEFAULT_SOCKET_KEEPALIVE_IDLE;
+	static const int DEFAULT_SOCKET_KEEPALIVE_INTERVAL;
+	static const int DEFAULT_SOCKET_KEEPALIVE_COUNT;
 
 protected:
 	void GetOptionalInt(const MojObject& obj, const char* prop, int& value, int min, int max);
@@ -115,6 +127,13 @@ protected:
 
 	// How many bodies to automatically download per folder
 	int m_numAutoDownloadBodies;
+
+	// TCP keepalive on the server connections (see SocketConnection::SetKeepAlive):
+	// seconds idle before the first probe (zero for none), seconds between
+	// probes, and unanswered probes before the connection counts as dead
+	int m_socketKeepAliveIdle;
+	int m_socketKeepAliveInterval;
+	int m_socketKeepAliveCount;
 
 	static ImapConfig s_instance;
 };

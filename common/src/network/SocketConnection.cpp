@@ -22,10 +22,14 @@
 #include "exceptions/GErrorException.h"
 #include <sstream>
 #include "exceptions/ExceptionUtils.h"
+#include "util/LogUtils.h"
+#include <cerrno>
+#include <cstring>
 
 #ifdef MOJ_LINUX
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #endif
 
@@ -36,6 +40,9 @@ SocketConnection::SocketConnection(GIOChannel* channel, bool useSsl)
   m_useSsl(useSsl),
   m_bindPort(0),
   m_connectTimeout(0),
+  m_keepAliveIdle(0),
+  m_keepAliveInterval(0),
+  m_keepAliveCount(0),
   m_connectedSignal(this),
   m_tlsReadySignal(this)
 {
@@ -76,6 +83,22 @@ MojRefCountedPtr<SocketConnection> SocketConnection::CreateSocket(const char* ho
 void SocketConnection::SetConnectTimeout(int seconds)
 {
 	m_connectTimeout = seconds;
+}
+
+void SocketConnection::SetKeepAlive(int idleSeconds, int intervalSeconds, int count)
+{
+	m_keepAliveIdle = idleSeconds;
+	m_keepAliveInterval = intervalSeconds;
+	m_keepAliveCount = count;
+}
+
+int SocketConnection::GetFD() const
+{
+	if(m_channel) {
+		return PmSockGetFD(reinterpret_cast<const PmSockIOChannel*>(m_channel));
+	} else {
+		return -1;
+	}
 }
 
 void SocketConnection::Connect(ConnectedSignal::SlotRef connectedSlot)
@@ -193,7 +216,45 @@ void SocketConnection::TLSError(const GError* error)
 
 void SocketConnection::Connected()
 {
+	if(m_keepAliveIdle > 0) {
+		EnableKeepAlive();
+	}
+
 	m_connectedSignal.fire(NULL);
+}
+
+void SocketConnection::EnableKeepAlive()
+{
+#ifdef MOJ_LINUX
+	// Not fatal: the connection works without it, it is only noticed later
+	// when it dies.
+	int fd = GetFD();
+	if(fd < 0) {
+		MojLogWarning(LogUtils::s_commonLog, "no socket to set keepalive on");
+		return;
+	}
+
+	const struct {
+		int level;
+		int name;
+		int value;
+		const char* label;
+	} options[] = {
+		{ IPPROTO_TCP, TCP_KEEPIDLE, m_keepAliveIdle, "TCP_KEEPIDLE" },
+		{ IPPROTO_TCP, TCP_KEEPINTVL, m_keepAliveInterval, "TCP_KEEPINTVL" },
+		{ IPPROTO_TCP, TCP_KEEPCNT, m_keepAliveCount, "TCP_KEEPCNT" },
+		{ SOL_SOCKET, SO_KEEPALIVE, 1, "SO_KEEPALIVE" },
+	};
+
+	for(const auto& option : options) {
+		if(setsockopt(fd, option.level, option.name, &option.value, sizeof(option.value)) != 0) {
+			int err = errno;
+			MojLogWarning(LogUtils::s_commonLog, "setting %s to %d failed: %s",
+					option.label, option.value, strerror(err));
+			return;
+		}
+	}
+#endif
 }
 
 void SocketConnection::ConnectError(const GError*  /*error*/)
@@ -204,6 +265,12 @@ void SocketConnection::ConnectError(const GError*  /*error*/)
 	UpdatePslVerifyResult(exc);
 
 	m_connectedSignal.fire(&exc);
+}
+
+bool SocketConnection::TimedOut() const
+{
+	return m_channel != NULL
+			&& PmSockGetLastError(reinterpret_cast<PmSockIOChannel*>(m_channel)) == PSL_ERR_TIMEDOUT;
 }
 
 void SocketConnection::SetException(const std::exception&  /*e*/)
