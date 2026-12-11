@@ -19,10 +19,16 @@
 #ifndef PREVIEWTEXTGENERATOR_H_
 #define PREVIEWTEXTGENERATOR_H_
 
+#include <cstddef>
 #include <string>
 
 class PreviewTextGenerator {
 public:
+	// How much of the start of a body the preview is made from. Newsletters
+	// often carry more than 8 KB of <head> and CSS before their first word, so
+	// with the 8 KB this used to be their preview was cut out of the CSS.
+	static constexpr size_t SOURCE_SIZE = 128 * 1024;
+
 	static std::string GeneratePreviewText(const std::string& text, size_t maxLength, bool html);
 	static void TruncateUTF8(std::string& s, size_t maxLength);
 	static std::string ReplaceEntities(const std::string& text);

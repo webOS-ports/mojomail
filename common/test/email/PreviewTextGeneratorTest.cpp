@@ -42,6 +42,89 @@ TEST(PreviewTextGeneratorTest, TestStrip)
 	EXPECT_EQ( "A B C", out );
 }
 
+// Each of these is the shape of a newsletter whose preview showed markup or CSS.
+TEST(PreviewTextGeneratorTest, TestStripComments)
+{
+	// Outlook's conditional comment: its <o:PixelsPerInch> left a "96"
+	string out = PreviewTextGenerator::GeneratePreviewText(
+		"<!--[if gte mso 9]><xml><o:OfficeDocumentSettings><o:PixelsPerInch>96</o:PixelsPerInch>"
+		"</o:OfficeDocumentSettings></xml><![endif]--> Hello", 100, true);
+	EXPECT_EQ( "Hello", out );
+
+	// CSS hidden in a comment, with '>' in a selector
+	out = PreviewTextGenerator::GeneratePreviewText("A <!-- td > p { margin:0 } --> B", 100, true);
+	EXPECT_EQ( "A B", out );
+
+	// A comment the buffer ends in
+	out = PreviewTextGenerator::GeneratePreviewText("A <!-- .card { width:100%;", 100, true);
+	EXPECT_EQ( "A", out );
+}
+
+TEST(PreviewTextGeneratorTest, TestStripUnclosedBlocks)
+{
+	// The buffer ends inside a style block: none of its CSS is text
+	string out = PreviewTextGenerator::GeneratePreviewText("A <style type=\"text/css\">\np{ margin:10px 0; }", 100, true);
+	EXPECT_EQ( "A", out );
+
+	out = PreviewTextGenerator::GeneratePreviewText("<html><head><meta charset=\"utf-8\"><style>h1 { color:red }</style>", 100, true);
+	EXPECT_EQ( "", out );
+
+	// Closed blocks across lines, and a title
+	out = PreviewTextGenerator::GeneratePreviewText(
+		"<html><head>\n<title>Shop</title>\n<style>\n@media screen { a { color: red } }\n</style>\n</head>\n<body>Hello</body>", 100, true);
+	EXPECT_EQ( "Hello", out );
+
+	// A title with no head around it
+	out = PreviewTextGenerator::GeneratePreviewText("<html><title>Shop</title><p>Hello</p>", 100, true);
+	EXPECT_EQ( "Hello", out );
+
+	// A mailer that puts the body inside the head ends the head at the body
+	out = PreviewTextGenerator::GeneratePreviewText("<head><style>p{}</style><body><p>Hello</p></body></head>", 100, true);
+	EXPECT_EQ( "Hello", out );
+
+	// <header> is not <head>
+	out = PreviewTextGenerator::GeneratePreviewText("<header>Top</header> Text", 100, true);
+	EXPECT_EQ( "Top Text", out );
+
+	// Plain text keeps what looks like markup
+	out = PreviewTextGenerator::GeneratePreviewText("Use <!-- and <style> in HTML", 100, false);
+	EXPECT_EQ( "Use <!-- and <style> in HTML", out );
+}
+
+TEST(PreviewTextGeneratorTest, TestInvisiblePadding)
+{
+	// A newsletter's preview padding, as entities and as UTF-8
+	string out = PreviewTextGenerator::GeneratePreviewText(
+		"Trips to Mallorca &#847; &zwnj; &nbsp; &#8199; &#65279; &#847; &zwnj; &nbsp; &#8199; &#65279; <p>Book now</p>", 100, true);
+	EXPECT_EQ( "Trips to Mallorca Book now", out );
+
+	out = PreviewTextGenerator::GeneratePreviewText(
+		"Deal\xCD\x8F\xCD\x8F\xE2\x80\x8C\xC2\xAD \xE2\x80\x87\xEF\xBB\xBF of\xE2\x81\xA0 the\xE2\x80\x8B day", 100, false);
+	EXPECT_EQ( "Deal of the day", out );
+
+	// Blank Braille patterns and Hangul fillers
+	out = PreviewTextGenerator::GeneratePreviewText("Gift \xE2\xA0\x80 \xE2\xA0\x80 \xE3\x85\xA4 \xE2\xA0\x80 inside", 100, false);
+	EXPECT_EQ( "Gift inside", out );
+
+	// A Braille letter is kept
+	out = PreviewTextGenerator::GeneratePreviewText("\xE2\xA0\x81 dot", 100, false);
+	EXPECT_EQ( "\xE2\xA0\x81 dot", out );
+
+	// Other text of more than one byte is kept
+	out = PreviewTextGenerator::GeneratePreviewText("Caf\xC3\xA9 \xE2\x80\x9Cxiaomi\xE2\x80\x9D \xE2\x82\xAC" "5", 100, false);
+	EXPECT_EQ( "Caf\xC3\xA9 \xE2\x80\x9Cxiaomi\xE2\x80\x9D \xE2\x82\xAC" "5", out );
+}
+
+TEST(PreviewTextGeneratorTest, TestSourceSize)
+{
+	// A preview is cut from the text after a head far longer than the 8 KB
+	// that used to be read
+	string html = "<html><head><style>" + string(40000, ' ') + "p { margin:0 }</style></head><body>Hello</body>";
+	ASSERT_LE( html.size(), PreviewTextGenerator::SOURCE_SIZE );
+	string out = PreviewTextGenerator::GeneratePreviewText(html.substr(0, PreviewTextGenerator::SOURCE_SIZE), 100, true);
+	EXPECT_EQ( "Hello", out );
+}
+
 TEST(PreviewTextGeneratorTest, TestReplaceEntities)
 {
 	string out;
