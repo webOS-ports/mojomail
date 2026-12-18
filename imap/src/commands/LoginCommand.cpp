@@ -74,6 +74,34 @@ void LoginCommand::RunImpl()
 	} CATCH_AS_FAILURE
 }
 
+// The error for a NO response to LOGIN. BAD_USERNAME_OR_PASSWORD stops the
+// account from syncing until a login succeeds, so a refusal that is not about
+// the password must not end up as that one.
+MailError::ErrorCode LoginCommand::GetLoginError(const string& line)
+{
+	// Response codes from RFC 5530 (LIMIT: too many connections, for a login)
+	if(boost::istarts_with(line, "[UNAVAILABLE]")
+	|| boost::istarts_with(line, "[INUSE]")
+	|| boost::istarts_with(line, "[LIMIT]")) {
+		return MailError::ACCOUNT_UNAVAILABLE;
+	} else if(boost::istarts_with(line, "[SERVERBUG]")) {
+		return MailError::SERVER_ERROR;
+	}
+
+	// Handle common error messages from Gmail
+	if(boost::icontains(line, "Web login required")) {
+		return MailError::ACCOUNT_WEB_LOGIN_REQUIRED;
+	} else if(boost::icontains(line, "Too many simultaneous connections")) {
+		return MailError::ACCOUNT_UNAVAILABLE;
+	} else if(boost::icontains(line, "Your account is not enabled for IMAP use")) {
+		return MailError::IMAP_NOT_ENABLED;
+	} else if(boost::icontains(line, "System Error")) {
+		return MailError::SERVER_ERROR;
+	}
+
+	return MailError::BAD_USERNAME_OR_PASSWORD;
+}
+
 MojErr LoginCommand::LoginResponse()
 {
 	CommandTraceFunction();
@@ -87,20 +115,7 @@ MojErr LoginCommand::LoginResponse()
 			m_session.LoginSuccess();
 		} else if (status == NO) {
 			// login failed
-			MailError::ErrorCode errorCode = MailError::BAD_USERNAME_OR_PASSWORD;
-
-			// Handle common error messages from Gmail
-			if(boost::icontains(line, "Web login required")) {
-				errorCode = MailError::ACCOUNT_WEB_LOGIN_REQUIRED;
-			} else if(boost::icontains(line, "Too many simultaneous connections")) {
-				errorCode = MailError::ACCOUNT_UNAVAILABLE;
-			} else if(boost::icontains(line, "Your account is not enabled for IMAP use")) {
-				errorCode = MailError::IMAP_NOT_ENABLED;
-			} else if(boost::icontains(line, "System Error")) {
-				errorCode = MailError::SERVER_ERROR;
-			}
-
-			m_session.LoginFailure(errorCode, line);
+			m_session.LoginFailure(GetLoginError(line), line);
 		} else if (status == BAD) {
 			m_session.LoginFailure(MailError::ACCOUNT_UNKNOWN_AUTH_ERROR, line);
 		} else {

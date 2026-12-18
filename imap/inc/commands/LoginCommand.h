@@ -20,6 +20,7 @@
 #define LOGINCOMMAND_H_
 
 #include "commands/ImapSessionCommand.h"
+#include "CommonErrors.h"
 #include "protocol/CapabilityResponseParser.h"
 
 class LoginCommand : public ImapSessionCommand
@@ -36,6 +37,8 @@ public:
 	static const int LOGIN_TIMEOUT;
 
 protected:
+	static MailError::ErrorCode GetLoginError(const std::string& line);
+
 	MojRefCountedPtr<CapabilityResponseParser>	m_responseParser;
 	
 	ImapResponseParser::DoneSignal::Slot<LoginCommand>	m_loginResponseSlot;
