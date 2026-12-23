@@ -370,6 +370,18 @@ MojErr EasClient::GetAccountResponse(MojObject& response, MojErr errCode)
     return MojErrNone;
 }
 
+void EasClient::SeedAccount(const boost::shared_ptr<EasAccount>& account)
+{
+    MojLogTrace(m_log);
+
+    // Pretend we just came back from the database so SetAccount() advances the
+    // state machine (NeedsOptions/Provision/FolderSync) instead of waiting for a
+    // GetAccount round-trip against a record that does not exist yet. The record
+    // is created on the first SaveAccountToDatabase() during OPTIONS/Provision.
+    SetState(State_GettingAccount);
+    SetAccount(account);
+}
+
 void EasClient::SaveAccountToDatabase()
 {
     MojLogTrace(m_log);

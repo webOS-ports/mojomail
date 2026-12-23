@@ -239,11 +239,68 @@ MojErr EasBusDispatcher::AccountCreated(MojServiceMessage* msg, MojObject& paylo
         return MojErrNone;
     }
 
-    // Get or create client for this account, and kick the state machine off
-    // right away (account fetch -> OPTIONS -> Provision -> FolderSync -> idle ->
-    // ping) rather than waiting for an explicit syncAccount call.
+    // Get or create client for this account.
     MojRefCountedPtr<EasClient> client = GetOrCreateClient(accountId);
-    client->CheckQueue();
+
+    // The Accounts framework hands us the account config + credentials here on
+    // first login (same shape validateAccount accepts). When present, seed the
+    // state machine directly so the very first OPTIONS/Provision/FolderSync
+    // carries the server + bearer token — otherwise GetAccountFromDatabase would
+    // find no record and start from a blank account with no token.
+    MojObject config, creds;
+    bool haveConfig = payload.get("config", config);
+    bool haveCreds  = payload.get("credentials", creds);
+
+    std::string server, username, domain, password, email, accessToken, refreshToken;
+    (void)haveConfig;
+    (void)(GetStr(payload, "serverUrl", server) || GetStr(payload, "server", server) ||
+           GetStr(payload, "url", server)       || GetStr(payload, "hostname", server) ||
+           GetStr(config,  "serverUrl", server) || GetStr(config,  "server", server) ||
+           GetStr(config,  "url", server)       || GetStr(config,  "hostname", server));
+    (void)(GetStr(payload, "username", username) || GetStr(payload, "user", username) ||
+           GetStr(config,  "username", username) || GetStr(creds,   "username", username));
+    (void)(GetStr(payload, "domain", domain) || GetStr(config, "domain", domain));
+    (void)(GetStr(payload, "password", password) || GetStr(creds, "password", password) ||
+           GetStr(config,  "password", password));
+    (void)(GetStr(payload, "email", email) || GetStr(config, "email", email) ||
+           GetStr(payload, "emailAddress", email) || GetStr(config, "emailAddress", email));
+    if (username.empty()) { username = email; }
+
+    MojObject credsCommon;
+    bool haveCredsCommon = creds.get("common", credsCommon);
+    MojInt64 tokenExpiry = 0;
+    (void)(GetStr(payload, "accessToken", accessToken) || GetStr(config, "accessToken", accessToken) ||
+           GetStr(credsCommon, "accessToken", accessToken));
+    (void)(GetStr(payload, "refreshToken", refreshToken) || GetStr(config, "refreshToken", refreshToken) ||
+           GetStr(credsCommon, "refreshToken", refreshToken));
+    if (haveCredsCommon) { credsCommon.get("expiry", tokenExpiry); }
+
+    // O365 modern auth always talks to outlook.office365.com; default the server
+    // when the OAuth path didn't carry one (mirrors ValidateAccount).
+    if (server.empty() && !accessToken.empty()) {
+        server = "https://outlook.office365.com";
+    }
+
+    bool haveCredsToSeed = (!accessToken.empty() || !password.empty()) && !server.empty();
+    if (haveCredsToSeed) {
+        MojLogInfo(m_log,
+                   "AccountCreated: seeding account (server=%s user=%s hasToken=%d) and starting sync",
+                   server.c_str(), username.c_str(), (int)!accessToken.empty());
+        boost::shared_ptr<EasAccount> account(new EasAccount());
+        account->SetAccountId(accountId);
+        account->SetServerUrl(server);
+        account->SetUsername(username);
+        account->SetDomain(domain);
+        account->SetPassword(password);
+        account->SetAccessToken(accessToken);
+        account->SetRefreshToken(refreshToken);
+        account->SetTokenExpiry(tokenExpiry);
+        client->SeedAccount(account);
+    } else {
+        // No credentials in the payload (e.g. an explicit re-sync of an account
+        // whose record already exists): kick the normal fetch-driven path.
+        client->CheckQueue();
+    }
 
     // Reply success
     MojObject reply;

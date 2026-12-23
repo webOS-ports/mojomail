@@ -79,6 +79,11 @@ public:
 
     // Account management
     void SetAccount(const boost::shared_ptr<EasAccount>& account);
+    // First-login seed: inject a fully-populated account (server + token) straight
+    // into the state machine, bypassing the empty-database fetch. Used by
+    // accountCreated when the Accounts framework hands us credentials so the very
+    // first OPTIONS/Provision/FolderSync carries the bearer token.
+    void SeedAccount(const boost::shared_ptr<EasAccount>& account);
     const boost::shared_ptr<EasAccount>& GetAccount() const { return m_account; }
     const MojObject& GetAccountId() const { return m_accountId; }
     std::string GetAccountIdString() const { return m_accountIdString; }
