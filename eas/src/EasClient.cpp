@@ -65,8 +65,13 @@ EasClient::EasClient(MojLunaService* service,
     , m_state(State_NeedsAccountInfo)
     , m_pingActive(false)
     , m_pingHeartbeat(540)  // Default 9 minutes
+    , m_saveInFlight(false)
+    , m_saveAgain(false)
+    , m_saveSlot2(false)
     , m_getAccountSlot(this, &EasClient::GetAccountResponse)
     , m_saveAccountSlot(this, &EasClient::SaveAccountResponse)
+    , m_saveAccountSlot2(this, &EasClient::SaveAccountResponse)
+    , m_readCredsSlot(this, &EasClient::ReadCredentialsResponse)
 {
     // Convert account ID to string for logging
     MojString idStr;
@@ -109,6 +114,12 @@ void EasClient::SetAccount(const boost::shared_ptr<EasAccount>& account)
         m_protocolVersion = account->GetProtocolVersion();
         m_policyKey = account->GetPolicyKey();
         m_folderSyncKey = account->GetFolderSyncKey();
+
+        // The command manager starts paused (like imap/pop) so no command runs
+        // before the account/token is available. Now that we have the account,
+        // resume it so the OPTIONS/Provision/FolderSync/Sync commands dispatch;
+        // nothing else ever resumed it, which left the handshake stalled.
+        m_commandManager->Resume();
 
         if (m_state == State_GettingAccount) {
             // Determine next state based on what we have
@@ -176,7 +187,11 @@ void EasClient::CheckQueue()
             return;
 
         case State_GettingOptions:
-            // Waiting for OPTIONS response
+            // The OPTIONS command is queued; dispatch it and wait for its
+            // completion callback (OptionsSuccess) to advance the state. The
+            // protocol-handshake states must run commands themselves — only
+            // Idle/Syncing/Pinging did, which left the handshake stalled.
+            m_commandManager->RunCommands();
             return;
 
         case State_NeedsProvision:
@@ -186,7 +201,8 @@ void EasClient::CheckQueue()
             return;
 
         case State_Provisioning:
-            // Waiting for provision response
+            // Waiting for provision response — dispatch the queued command.
+            m_commandManager->RunCommands();
             return;
 
         case State_NeedsFolderSync:
@@ -196,7 +212,8 @@ void EasClient::CheckQueue()
             return;
 
         case State_FolderSyncing:
-            // Waiting for folder sync response
+            // Waiting for folder sync response — dispatch the queued command.
+            m_commandManager->RunCommands();
             return;
 
         case State_Idle:
@@ -260,9 +277,14 @@ void EasClient::SyncFolder(const MojObject& folderId)
     folderId.stringValue(folderIdStr);
     MojLogInfo(m_log, "SyncFolder requested: %s", folderIdStr.data());
 
+    // Match either the db8 _id (GetId) or the EAS server id (GetServerId), so a
+    // caller can pass whichever it has (e.g. the "serverId" field from a folder
+    // query) without first looking up the internal _id.
+    std::string folderIdString = folderIdStr.data();
     for (size_t i = 0; i < m_folders.size(); ++i) {
-        if (m_folders[i].GetId() == folderId) {
-            MojRefCountedPtr<SyncCommand> cmd(new SyncCommand(*this, folderId));
+        if (m_folders[i].GetId() == folderId ||
+            m_folders[i].GetServerId() == folderIdString) {
+            MojRefCountedPtr<SyncCommand> cmd(new SyncCommand(*this, m_folders[i].GetId()));
             cmd->SetFolderServerId(m_folders[i].GetServerId());
             cmd->SetCollectionClass(m_folders[i].GetCollectionClass());
             cmd->SetSyncKey(m_folders[i].GetSyncKey());
@@ -382,11 +404,85 @@ void EasClient::SeedAccount(const boost::shared_ptr<EasAccount>& account)
     SetAccount(account);
 }
 
+void EasClient::SeedAccountWithCredentials(const boost::shared_ptr<EasAccount>& account)
+{
+    MojLogTrace(m_log);
+
+    // Hold the (tokenless) account and ask the Accounts service for the bearer
+    // token it stored in its keystore at createAccount time. ReadCredentialsResponse
+    // injects the token and seeds the handshake.
+    m_account = account;
+
+    MojObject payload;
+    payload.put("accountId", m_accountId);
+    payload.putString("name", _T("common"));
+
+    MojLogInfo(m_log, "Fetching credentials from Accounts service for account %s",
+               m_accountIdString.c_str());
+    try {
+        SendRequest(m_readCredsSlot, "com.palm.service.accounts", "readCredentials", payload);
+    } catch (const std::exception& e) {
+        MojLogError(m_log, "readCredentials request failed to send: %s", e.what());
+        SetAccountError(MailError::INTERNAL_ERROR, "Could not request account credentials");
+    }
+}
+
+MojErr EasClient::ReadCredentialsResponse(MojObject& response, MojErr errCode)
+{
+    MojLogTrace(m_log);
+
+    if (errCode != MojErrNone) {
+        MojLogError(m_log, "readCredentials failed: %d", (int)errCode);
+        SetAccountError(MailError::INTERNAL_ERROR, "Could not read account credentials");
+        return MojErrNone;
+    }
+
+    // Reply shape: { returnValue: true, credentials: { accessToken: "...", ... } }
+    std::string accessToken, refreshToken;
+    MojObject credentials;
+    if (response.get("credentials", credentials)) {
+        MojString s;
+        bool found = false;
+        if (credentials.get("accessToken", s, found) == MojErrNone && found && s.length() > 0) {
+            accessToken = s.data();
+        }
+        found = false;
+        if (credentials.get("refreshToken", s, found) == MojErrNone && found && s.length() > 0) {
+            refreshToken = s.data();
+        }
+    }
+
+    if (accessToken.empty() || !m_account) {
+        MojLogError(m_log, "readCredentials: no access token in credentials");
+        SetAccountError(MailError::INTERNAL_ERROR, "No access token in account credentials");
+        return MojErrNone;
+    }
+
+    m_account->SetAccessToken(accessToken);
+    if (!refreshToken.empty()) {
+        m_account->SetRefreshToken(refreshToken);
+    }
+
+    MojLogInfo(m_log, "Credentials fetched; seeding account %s", m_accountIdString.c_str());
+    SeedAccount(m_account);
+    return MojErrNone;
+}
+
 void EasClient::SaveAccountToDatabase()
 {
     MojLogTrace(m_log);
 
     if (!m_dbInterface || !m_account) {
+        return;
+    }
+
+    // Only one save may be in flight at a time. The handshake fires several saves
+    // in quick succession (OPTIONS/Provision/FolderSync), and until the first one
+    // comes back we don't yet have the record's _id — issuing them all in parallel
+    // would make db8 create a new record for each (duplicate account rows). Coalesce
+    // any request that arrives while a save is pending into one follow-up.
+    if (m_saveInFlight) {
+        m_saveAgain = true;
         return;
     }
 
@@ -397,8 +493,15 @@ void EasClient::SaveAccountToDatabase()
         return;
     }
 
-    err = m_dbInterface->SaveAccount(m_saveAccountSlot, accountObj);
+    // Alternate between the two save slots so the coalesced follow-up (issued
+    // from inside SaveAccountResponse) never re-arms the slot that is still
+    // dispatching the current response.
+    m_saveInFlight = true;
+    m_saveSlot2 = !m_saveSlot2;
+    err = m_dbInterface->SaveAccount(m_saveSlot2 ? m_saveAccountSlot2 : m_saveAccountSlot,
+                                     accountObj);
     if (err != MojErrNone) {
+        m_saveInFlight = false;
         MojLogError(m_log, "SaveAccountToDatabase failed to issue request: %d", (int)err);
     }
 }
@@ -407,26 +510,38 @@ MojErr EasClient::SaveAccountResponse(MojObject& response, MojErr errCode)
 {
     MojLogTrace(m_log);
 
+    m_saveInFlight = false;
+
     if (errCode != MojErrNone) {
         MojLogError(m_log, "SaveAccount failed: %d", (int)errCode);
-        return MojErrNone;
-    }
-
-    // Capture the assigned _id on first save (account->ToDatabase() omits _id
-    // until we have one, so put() created a new record) so subsequent saves
-    // update it in place instead of creating duplicates.
-    if (m_account && m_account->GetId().undefined()) {
+    } else if (m_account) {
+        // Capture the _id (first save only — ToDatabase omits it until we have
+        // one, so the first put created the record) and the _rev (every save —
+        // db8 bumps it on each write and rejects the next put with -3960 unless it
+        // carries the current rev). Both keep subsequent saves updating the single
+        // record in place instead of creating duplicates or failing.
         MojObject results;
         MojObject result;
         if (response.get("results", results) && results.at(0, result)) {
             MojObject id;
-            if (result.get("id", id)) {
+            if (m_account->GetId().undefined() && result.get("id", id)) {
                 m_account->SetId(id);
             }
+            MojObject rev;
+            if (result.get("rev", rev)) {
+                m_account->SetRev(rev);
+            }
         }
+        MojLogDebug(m_log, "Account saved to database");
     }
 
-    MojLogDebug(m_log, "Account saved to database");
+    // Flush a single coalesced save for any request that arrived while this one
+    // was in flight. It now carries the _id captured above, so it updates the
+    // existing record in place rather than creating another.
+    if (m_saveAgain) {
+        m_saveAgain = false;
+        SaveAccountToDatabase();
+    }
     return MojErrNone;
 }
 
@@ -550,12 +665,6 @@ void EasClient::FolderSyncSuccess(const std::string& syncKey,
 
     m_folderSyncKey = syncKey;
 
-    // Save to account
-    if (m_account) {
-        m_account->SetFolderSyncKey(m_folderSyncKey);
-        SaveAccountToDatabase();
-    }
-
     // Track folders in memory for QueueSyncCommands()/SyncFolder()/ping folder
     // list. FolderSyncCommand::SaveFoldersToDatabase() already put these to db8
     // itself (it owns the folder objects/kind knowledge); this just keeps
@@ -565,6 +674,30 @@ void EasClient::FolderSyncSuccess(const std::string& syncKey,
         MojLogInfo(m_log, "  Folder: %s (%s)", folders[i].GetDisplayName().c_str(),
                    folders[i].GetServerId().c_str());
         m_folders.push_back(folders[i]);
+    }
+
+    // Resolve the EAS default folders to the mail account's special-folder
+    // pointers (inbox/drafts/sent/trash/outbox). The email app reads these to
+    // render the folder list and route messages; without inboxFolderId the
+    // account shows no folders. The folders now carry their db8 _ids (captured in
+    // FolderSyncCommand::SaveFoldersResponse).
+    if (m_account) {
+        m_account->SetFolderSyncKey(m_folderSyncKey);
+        for (size_t i = 0; i < folders.size(); ++i) {
+            const MojObject& id = folders[i].GetId();
+            if (id.undefined()) {
+                continue;
+            }
+            switch (folders[i].GetType()) {
+                case EasFolderType::DefaultInbox:   m_account->SetInboxFolderId(id);  break;
+                case EasFolderType::DefaultDrafts:  m_account->SetDraftsFolderId(id); break;
+                case EasFolderType::DefaultSent:    m_account->SetSentFolderId(id);   break;
+                case EasFolderType::DefaultDeleted: m_account->SetTrashFolderId(id);  break;
+                case EasFolderType::DefaultOutbox:  m_account->SetOutboxFolderId(id); break;
+                default: break;
+            }
+        }
+        SaveAccountToDatabase();
     }
 
     // Move to idle

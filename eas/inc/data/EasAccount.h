@@ -43,6 +43,12 @@ public:
     const MojObject& GetId() const { return m_id; }
     void SetId(const MojObject& id) { m_id = id; }
 
+    // db8 revision. A put that carries _id must also carry the current _rev or db8
+    // rejects it with MojErrDbRevNotSpecified (-3960); every save captures the rev
+    // the put response returns so the next update is accepted.
+    const MojObject& GetRev() const { return m_rev; }
+    void SetRev(const MojObject& rev) { m_rev = rev; }
+
     const MojObject& GetAccountId() const { return m_accountId; }
     void SetAccountId(const MojObject& id) { m_accountId = id; }
 
@@ -118,9 +124,25 @@ public:
     const std::string& GetErrorText() const { return m_errorText; }
     void SetErrorText(const std::string& text) { m_errorText = text; }
 
+    // Special-folder pointers. The LuneOS email app (and the notification/dashboard
+    // layer) read these from the mail account record to render the folder list and
+    // route messages; without at least inboxFolderId the account shows no folders.
+    // Populated after FolderSync from the EAS default folder types.
+    const MojObject& GetInboxFolderId() const { return m_inboxFolderId; }
+    void SetInboxFolderId(const MojObject& id) { m_inboxFolderId = id; }
+    const MojObject& GetDraftsFolderId() const { return m_draftsFolderId; }
+    void SetDraftsFolderId(const MojObject& id) { m_draftsFolderId = id; }
+    const MojObject& GetSentFolderId() const { return m_sentFolderId; }
+    void SetSentFolderId(const MojObject& id) { m_sentFolderId = id; }
+    const MojObject& GetTrashFolderId() const { return m_trashFolderId; }
+    void SetTrashFolderId(const MojObject& id) { m_trashFolderId = id; }
+    const MojObject& GetOutboxFolderId() const { return m_outboxFolderId; }
+    void SetOutboxFolderId(const MojObject& id) { m_outboxFolderId = id; }
+
 private:
     // Identifiers
     MojObject       m_id;
+    MojObject       m_rev;
     MojObject       m_accountId;
 
     // Server config
@@ -154,6 +176,13 @@ private:
     bool            m_initialSync;
     bool            m_hasError;
     std::string     m_errorText;
+
+    // Special-folder pointers (folder _id values; undefined until FolderSync)
+    MojObject       m_inboxFolderId;
+    MojObject       m_draftsFolderId;
+    MojObject       m_sentFolderId;
+    MojObject       m_trashFolderId;
+    MojObject       m_outboxFolderId;
 };
 
 #endif /* EASACCOUNT_H_ */

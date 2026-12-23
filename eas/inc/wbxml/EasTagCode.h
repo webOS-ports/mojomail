@@ -93,38 +93,43 @@ namespace EasTagCode {
     // Using enum for compile-time constants usable in switch statements
     // ========================================================================
 
+    // Token values from [MS-ASWBXML] v20250520, code page 0 (AirSync). The old
+    // table numbered these sequentially from 0x05, which was wrong for every tag
+    // after Sync (e.g. Status is 0x0E not 0x0B) — Sync requests were malformed
+    // (server returned AirSync Status 4) and responses mis-parsed.
     enum {
         AirSync_Sync           = 0x0005,
-        AirSync_Collections    = 0x0006,
-        AirSync_Collection     = 0x0007,
-        AirSync_Class          = 0x0008,
-        AirSync_SyncKey        = 0x0009,
-        AirSync_CollectionId   = 0x000A,
-        AirSync_Status         = 0x000B,
-        AirSync_Add            = 0x000C,
-        AirSync_Change         = 0x000D,
-        AirSync_Delete         = 0x000E,
-        AirSync_Fetch          = 0x000F,
-        AirSync_Options        = 0x0010,
-        AirSync_FilterType     = 0x0011,
-        AirSync_Truncation     = 0x0012,
-        AirSync_RTFTruncation  = 0x0013,
-        AirSync_Conflict       = 0x0014,
-        AirSync_Responses      = 0x0015,
-        AirSync_ApplicationData = 0x0016,
-        AirSync_GetChanges     = 0x0017,
-        AirSync_MoreAvailable  = 0x0018,
-        AirSync_WindowSize     = 0x0019,
-        AirSync_Commands       = 0x001A,
-        AirSync_ServerId       = 0x001B,
-        AirSync_ClientId       = 0x001C,
-        AirSync_Supported      = 0x001D,
-        AirSync_SoftDelete     = 0x001E,
-        AirSync_MIMESupport    = 0x001F,
-        AirSync_MIMETruncation = 0x0020,
-        AirSync_Wait           = 0x0021,
-        AirSync_Limit          = 0x0022,
-        AirSync_Partial        = 0x0023
+        AirSync_Responses      = 0x0006,
+        AirSync_Add            = 0x0007,
+        AirSync_Change         = 0x0008,
+        AirSync_Delete         = 0x0009,
+        AirSync_Fetch          = 0x000A,
+        AirSync_SyncKey        = 0x000B,
+        AirSync_ClientId       = 0x000C,
+        AirSync_ServerId       = 0x000D,
+        AirSync_Status         = 0x000E,
+        AirSync_Collection     = 0x000F,
+        AirSync_Class          = 0x0010,
+        AirSync_CollectionId   = 0x0012,
+        AirSync_GetChanges     = 0x0013,
+        AirSync_MoreAvailable  = 0x0014,
+        AirSync_WindowSize     = 0x0015,
+        AirSync_Commands       = 0x0016,
+        AirSync_Options        = 0x0017,
+        AirSync_FilterType     = 0x0018,
+        AirSync_Truncation     = 0x0019,  // 2.5 only
+        AirSync_RTFTruncation  = 0x001A,  // 2.5 only
+        AirSync_Conflict       = 0x001B,
+        AirSync_Collections    = 0x001C,
+        AirSync_ApplicationData = 0x001D,
+        AirSync_DeletesAsMoves = 0x001E,
+        AirSync_Supported      = 0x0020,
+        AirSync_SoftDelete     = 0x0021,
+        AirSync_MIMESupport    = 0x0022,
+        AirSync_MIMETruncation = 0x0023,
+        AirSync_Wait           = 0x0024,
+        AirSync_Limit          = 0x0025,
+        AirSync_Partial        = 0x0026
     };
 
     // ========================================================================
@@ -199,6 +204,27 @@ namespace EasTagCode {
         Provision_AllowBrowser = 0x0E28,
         Provision_AllowWiFi    = 0x0E2D,
         Provision_AllowBluetooth = 0x0E30
+    };
+
+    // ========================================================================
+    // Settings Tags (Code Page 0x12) - DeviceInformation subset
+    // (token values from [MS-ASWBXML] v20250520, code page 18)
+    // ========================================================================
+
+    enum {
+        Settings_Settings          = 0x1205,
+        Settings_Status            = 0x1206,
+        Settings_Get               = 0x1207,
+        Settings_Set               = 0x1208,
+        Settings_DeviceInformation = 0x1216,
+        Settings_Model             = 0x1217,
+        Settings_IMEI              = 0x1218,
+        Settings_FriendlyName      = 0x1219,
+        Settings_OS                = 0x121A,
+        Settings_OSLanguage        = 0x121B,
+        Settings_PhoneNumber       = 0x121C,
+        Settings_UserAgent         = 0x1220,
+        Settings_MobileOperator    = 0x1222
     };
 
     // ========================================================================

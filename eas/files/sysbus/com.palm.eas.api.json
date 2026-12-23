@@ -12,6 +12,7 @@
         "com.palm.eas/accountDeleted",
         "com.palm.eas/syncAccount",
         "com.palm.eas/syncFolder",
+        "com.palm.eas/createBridgeAccount",
         "com.palm.eas/sendMail",
         "com.palm.eas/moveEmail",
         "com.palm.eas/deleteEmail",

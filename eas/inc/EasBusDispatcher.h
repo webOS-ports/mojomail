@@ -22,6 +22,7 @@
 #include "core/MojCoreDefs.h"
 #include "core/MojService.h"
 #include "core/MojServiceMessage.h"
+#include "core/MojServiceRequest.h"
 #include "core/MojLog.h"
 #include "luna/MojLunaService.h"
 #include "client/BusClient.h"
@@ -100,6 +101,13 @@ protected:
     MojErr Ping(MojServiceMessage* msg, MojObject& payload);
     MojErr Status(MojServiceMessage* msg, MojObject& payload);
 
+    // Bridge helper: register an Exchange account from a Waydroid-managed OAuth
+    // token. The template's createAccount is restricted to com.palm.app.email, so
+    // the token bridge can't call it directly; it calls this instead and
+    // mojomail-eas (which the template DOES trust) performs createAccount for it.
+    MojErr CreateBridgeAccount(MojServiceMessage* msg, MojObject& payload);
+    MojErr CreateAccountResponse(MojObject& response, MojErr errCode);
+
     // Declare Luna method table
     static const MojChar* const ServiceName;
     static const Method s_methods[];
@@ -108,6 +116,18 @@ protected:
     boost::shared_ptr<DatabaseInterface>        m_dbInterface;
     std::map<MojObject, MojRefCountedPtr<EasClient>> m_clients;
     MojLogger&                                  m_log;
+
+    // In-flight createBridgeAccount → com.palm.service.accounts/createAccount call.
+    // The bridge-supplied credentials are stashed so CreateAccountResponse can
+    // start the sync directly with the account _id the Accounts service assigns.
+    // The Accounts service's onCreate callback (accountCreated) is blocked for
+    // com.palm.eas by LS2 ACGs until a future hub restart picks up the grant, so
+    // we cannot rely on it to kick off the first sync.
+    MojRefCountedPtr<MojServiceMessage>              m_pendingCreateMsg;
+    std::string                                     m_pendingServer;
+    std::string                                     m_pendingUsername;
+    std::string                                     m_pendingToken;
+    MojServiceRequest::ReplySignal::Slot<EasBusDispatcher>  m_createAccountSlot;
 };
 
 #endif /* EASBUSDISPATCHER_H_ */

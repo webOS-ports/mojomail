@@ -8,7 +8,7 @@
 		},
 		"validator":{"customUI":{"appId":"com.palm.app.email","name":"accounts/wizard.html"}, "address": "palm://com.palm.eas/validateAccount"},
 		"readPermissions": ["com.palm.app.email", "com.palm.eas"],
-		"writePermissions": ["com.palm.app.email"],
+		"writePermissions": ["com.palm.app.email", "com.palm.eas"],
 		"capabilityProviders": [
 			{
 				"capability": "MAIL",

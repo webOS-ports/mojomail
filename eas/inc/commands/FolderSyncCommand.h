@@ -60,6 +60,7 @@ private:
     std::vector<std::string>    m_deletedFolders;
     std::vector<EasFolder>      m_updatedFolders;
     int                         m_status;
+    bool                        m_deferNotify;  // wait for save response before notifying client
 
     MojDbClient::Signal::Slot<FolderSyncCommand>  m_saveFoldersSlot;
     MojDbClient::Signal::Slot<FolderSyncCommand>  m_deleteFoldersSlot;

@@ -144,6 +144,7 @@ private:
 FolderSyncCommand::FolderSyncCommand(EasClient& client)
     : EasNetworkCommand(client, EasCommandType::FolderSync)
     , m_status(0)
+    , m_deferNotify(false)
     , m_saveFoldersSlot(this, &FolderSyncCommand::SaveFoldersResponse)
     , m_deleteFoldersSlot(this, &FolderSyncCommand::DeleteFoldersResponse)
 {
@@ -270,6 +271,11 @@ void FolderSyncCommand::SaveFoldersToDatabase()
             MojErr err = db->SaveFolders(m_saveFoldersSlot, upserts);
             if (err != MojErrNone) {
                 MojLogError(s_log, "SaveFolders failed to issue request: %d", (int)err);
+            } else {
+                // The assigned db8 _ids come back in SaveFoldersResponse(); defer
+                // notifying the client until then so the in-memory folders carry
+                // their _id (emails synced into a folder need it as folderId).
+                m_deferNotify = true;
             }
         }
 
@@ -289,21 +295,41 @@ void FolderSyncCommand::SaveFoldersToDatabase()
         }
     }
 
-    // Notify client
-    GetClient().FolderSyncSuccess(m_syncKey, m_addedFolders);
-
-    // Complete the command
-    Complete();
+    // If no save request is pending, notify + complete now. Otherwise
+    // SaveFoldersResponse() does it once the assigned _ids are known.
+    if (!m_deferNotify) {
+        GetClient().FolderSyncSuccess(m_syncKey, m_addedFolders);
+        Complete();
+    }
 }
 
 MojErr FolderSyncCommand::SaveFoldersResponse(MojObject& response, MojErr errCode)
 {
-    (void)response;
     if (errCode != MojErrNone) {
         MojLogError(s_log, "SaveFolders failed: %d", (int)errCode);
     } else {
         MojLogDebug(s_log, "Folders saved to database");
+        // db8 put returns results[] in the same order as the upserts we sent
+        // (added folders first, then updated). Copy the assigned _ids back onto
+        // the added folders so items synced into them get the correct folderId.
+        MojObject results;
+        if (response.get("results", results)) {
+            for (size_t i = 0; i < m_addedFolders.size(); ++i) {
+                MojObject result;
+                if (!results.at(i, result)) {
+                    break;
+                }
+                MojObject id;
+                if (result.get("id", id)) {
+                    m_addedFolders[i].SetId(id);
+                }
+            }
+        }
     }
+
+    // Notify the client now that the folders carry their assigned _ids.
+    GetClient().FolderSyncSuccess(m_syncKey, m_addedFolders);
+    Complete();
     return MojErrNone;
 }
 

@@ -225,6 +225,19 @@ void ProvisionCommand::GenerateInitialRequest(WbxmlEncoder& encoder)
     // </Provision>
 
     encoder.StartTag(EasTagCode::Provision_Provision);
+
+    // EAS 14.1+/16.1 require DeviceInformation (Settings code page) in the
+    // initial Provision request, otherwise the server replies with status 165
+    // (DeviceInformationRequired). Set must contain at least Model.
+    encoder.StartTag(EasTagCode::Settings_DeviceInformation);
+    encoder.StartTag(EasTagCode::Settings_Set);
+    encoder.Text(EasTagCode::Settings_Model, "LuneOS");
+    encoder.Text(EasTagCode::Settings_FriendlyName, "LuneOS");
+    encoder.Text(EasTagCode::Settings_OS, "LuneOS");
+    encoder.Text(EasTagCode::Settings_UserAgent, "LuneOS-EAS");
+    encoder.EndTag(EasTagCode::Settings_Set);
+    encoder.EndTag(EasTagCode::Settings_DeviceInformation);
+
     encoder.StartTag(EasTagCode::Provision_Policies);
     encoder.StartTag(EasTagCode::Provision_Policy);
     encoder.Text(EasTagCode::Provision_PolicyType, POLICY_TYPE_WBXML);
@@ -333,6 +346,20 @@ void ProvisionCommand::ProcessProvisionResponse()
 
     switch (m_phase) {
         case Phase_Initial:
+            // Policy Status 2 = "There is no policy for this client"
+            // ([MS-ASPROV] 2.2.2.54.1). There is nothing to acknowledge, so
+            // finish provisioning with the null policy key "0" and move straight
+            // to FolderSync. (Common for mailboxes with no EAS device policy.)
+            if (m_policyStatus == PolicyStatus_NoPolicyDefined) {
+                MojLogInfo(s_log, "No device policy for this client; skipping acknowledge");
+                m_policyKey = "0";
+                SavePolicyToDatabase();
+                m_client.ProvisionSuccess(m_policyKey);
+                m_phase = Phase_Complete;
+                Complete();
+                return;
+            }
+
             // Got policy from server, now need to acknowledge
             if (m_tempPolicyKey.empty()) {
                 MojLogError(s_log, "No policy key received in initial response");

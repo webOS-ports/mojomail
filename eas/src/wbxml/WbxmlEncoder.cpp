@@ -58,9 +58,11 @@ void WbxmlEncoder::Init()
     m_buffer.push_back(WBXML_VERSION);
     // Public ID (unknown)
     m_buffer.push_back(WBXML_PUBLIC_ID);
-    // Charset (UTF-8 as multi-byte int)
-    m_buffer.push_back(0x01);  // First byte of 106
-    m_buffer.push_back(0x6A);  // Second byte of 106
+    // Charset: a multi-byte integer. UTF-8 = 106 = 0x6A, which is < 128 and so
+    // encodes as a SINGLE byte. (The old code emitted 0x01 0x6A, two bytes,
+    // which the server read as charset=1 plus a bogus string-table length,
+    // corrupting the whole document -> EAS status 102 InvalidWBXML.)
+    m_buffer.push_back(WBXML_CHARSET_UTF8);
     // String table length
     m_buffer.push_back(WBXML_STRING_TABLE_LENGTH);
 }

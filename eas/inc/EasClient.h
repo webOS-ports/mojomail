@@ -84,6 +84,12 @@ public:
     // accountCreated when the Accounts framework hands us credentials so the very
     // first OPTIONS/Provision/FolderSync carries the bearer token.
     void SeedAccount(const boost::shared_ptr<EasAccount>& account);
+    // Like SeedAccount, but the bearer token is not in hand: the account carries
+    // server/username/deviceId, and the OAuth access token lives in the Accounts
+    // service keystore. Fetch it via com.palm.service.accounts/readCredentials,
+    // then seed the state machine. Used by the standard accounts-framework
+    // onCreate path (which passes only {accountId, config}, never the token).
+    void SeedAccountWithCredentials(const boost::shared_ptr<EasAccount>& account);
     const boost::shared_ptr<EasAccount>& GetAccount() const { return m_account; }
     const MojObject& GetAccountId() const { return m_accountId; }
     std::string GetAccountIdString() const { return m_accountIdString; }
@@ -158,6 +164,9 @@ protected:
     MojErr GetAccountResponse(MojObject& response, MojErr errCode);
     MojErr SaveAccountResponse(MojObject& response, MojErr errCode);
 
+    // com.palm.service.accounts/readCredentials response (for SeedAccountWithCredentials)
+    MojErr ReadCredentialsResponse(MojObject& response, MojErr errCode);
+
     static MojLogger s_log;
 
     EasBusDispatcher*                       m_busDispatcher;
@@ -188,8 +197,25 @@ protected:
     bool            m_pingActive;
     int             m_pingHeartbeat;
 
+    // Account-save serialization. OptionsSuccess/ProvisionSuccess/FolderSyncSuccess
+    // can each call SaveAccountToDatabase() before the first save's response has
+    // captured the assigned _id; without this guard every such put has no _id and
+    // db8 creates a NEW record (duplicate account rows). m_saveInFlight blocks a
+    // second concurrent put and m_saveAgain coalesces the pending requests into one
+    // follow-up save (which carries the _id and updates in place). The coalesced
+    // follow-up is issued from inside SaveAccountResponse (the save slot's own
+    // fire callback); a MojSignal slot cannot be re-armed while it is still
+    // connected to the firing request, so two slots are used alternately
+    // (m_saveSlot2 toggles) — the follow-up always goes out on the slot that is
+    // not currently dispatching.
+    bool            m_saveInFlight;
+    bool            m_saveAgain;
+    bool            m_saveSlot2;
+
     MojDbClient::Signal::Slot<EasClient>    m_getAccountSlot;
     MojDbClient::Signal::Slot<EasClient>    m_saveAccountSlot;
+    MojDbClient::Signal::Slot<EasClient>    m_saveAccountSlot2;
+    MojServiceRequest::ReplySignal::Slot<EasClient>  m_readCredsSlot;
 };
 
 #endif /* EASCLIENT_H_ */

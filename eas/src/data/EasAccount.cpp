@@ -63,6 +63,7 @@ MojErr EasAccount::FromDatabase(const MojObject& obj)
 
     // Get _id - returns bool, not MojErr
     obj.get("_id", m_id);
+    obj.get("_rev", m_rev);
 
     // Get accountId - returns bool, not MojErr
     obj.get("accountId", m_accountId);
@@ -113,6 +114,13 @@ MojErr EasAccount::FromDatabase(const MojObject& obj)
         m_folderSyncKey = strVal.data();
     }
 
+    // Special-folder pointers (MojObject ids)
+    obj.get("inboxFolderId", m_inboxFolderId);
+    obj.get("draftsFolderId", m_draftsFolderId);
+    obj.get("sentFolderId", m_sentFolderId);
+    obj.get("trashFolderId", m_trashFolderId);
+    obj.get("outboxFolderId", m_outboxFolderId);
+
     // Sync settings - get for MojInt64 returns bool directly
     MojInt64 intVal;
     if (obj.get("syncFrequencyMins", intVal)) {
@@ -160,6 +168,11 @@ MojErr EasAccount::ToDatabase(MojObject& obj) const
     if (!m_id.undefined()) {
         err = obj.put("_id", m_id);
         MojErrCheck(err);
+        // _rev must accompany _id on an update or db8 returns -3960.
+        if (!m_rev.undefined()) {
+            err = obj.put("_rev", m_rev);
+            MojErrCheck(err);
+        }
     }
     if (!m_accountId.undefined()) {
         err = obj.put("accountId", m_accountId);
@@ -215,6 +228,14 @@ MojErr EasAccount::ToDatabase(MojObject& obj) const
     MojErrCheck(err);
     err = obj.putString("errorText", m_errorText.c_str());
     MojErrCheck(err);
+
+    // Special-folder pointers (read by the email app to render folders). Only
+    // emit the ones we have resolved so we don't overwrite them with null.
+    if (!m_inboxFolderId.undefined())  { err = obj.put("inboxFolderId",  m_inboxFolderId);  MojErrCheck(err); }
+    if (!m_draftsFolderId.undefined()) { err = obj.put("draftsFolderId", m_draftsFolderId); MojErrCheck(err); }
+    if (!m_sentFolderId.undefined())   { err = obj.put("sentFolderId",   m_sentFolderId);   MojErrCheck(err); }
+    if (!m_trashFolderId.undefined())  { err = obj.put("trashFolderId",  m_trashFolderId);  MojErrCheck(err); }
+    if (!m_outboxFolderId.undefined()) { err = obj.put("outboxFolderId", m_outboxFolderId); MojErrCheck(err); }
 
     return MojErrNone;
 }

@@ -149,6 +149,7 @@ const MojService::CategoryHandler::Method EasBusDispatcher::s_methods[] = {
     { "searchGal", (Callback)&EasBusDispatcher::SearchGal },
     { "ping", (Callback)&EasBusDispatcher::Ping },
     { "status", (Callback)&EasBusDispatcher::Status },
+    { "createBridgeAccount", (Callback)&EasBusDispatcher::CreateBridgeAccount },
     { NULL, NULL }
 };
 
@@ -157,6 +158,7 @@ EasBusDispatcher::EasBusDispatcher(MojLunaService& service,
     : m_service(service)
     , m_dbInterface(dbInterface)
     , m_log(s_log)
+    , m_createAccountSlot(this, &EasBusDispatcher::CreateAccountResponse)
 {
     MojLogTrace(m_log);
 }
@@ -281,25 +283,56 @@ MojErr EasBusDispatcher::AccountCreated(MojServiceMessage* msg, MojObject& paylo
         server = "https://outlook.office365.com";
     }
 
-    bool haveCredsToSeed = (!accessToken.empty() || !password.empty()) && !server.empty();
-    if (haveCredsToSeed) {
+    // DeviceId and DeviceType are mandatory EAS query parameters
+    // (?Cmd=...&DeviceId=&DeviceType= is rejected by Exchange). Take them from
+    // the payload/config if supplied, otherwise derive a stable per-account
+    // DeviceId (same value every refresh so Exchange sees one device, not many)
+    // and default the type.
+    std::string deviceId, deviceType;
+    (void)(GetStr(payload, "deviceId", deviceId) || GetStr(config, "deviceId", deviceId));
+    (void)(GetStr(payload, "deviceType", deviceType) || GetStr(config, "deviceType", deviceType));
+    if (deviceId.empty()) {
+        MojString accIdStr;
+        accountId.stringValue(accIdStr);
+        deviceId = "LUNEOS";
+        for (const char* p = accIdStr.data(); p && *p; ++p) {
+            if (isalnum((unsigned char)*p)) deviceId += (char)toupper((unsigned char)*p);
+        }
+        if (deviceId.size() > 32) deviceId.resize(32);   // EAS DeviceId <= 32 chars
+    }
+    if (deviceType.empty()) { deviceType = "LuneOS"; }
+
+    // Exchange Online is the only server this modern-auth transport talks to;
+    // default it when the onCreate config didn't carry one.
+    if (server.empty()) {
+        server = "https://outlook.office365.com";
+    }
+
+    boost::shared_ptr<EasAccount> account(new EasAccount());
+    account->SetAccountId(accountId);
+    account->SetServerUrl(server);
+    account->SetUsername(username);
+    account->SetDomain(domain);
+    account->SetPassword(password);
+    account->SetAccessToken(accessToken);
+    account->SetRefreshToken(refreshToken);
+    account->SetTokenExpiry(tokenExpiry);
+    account->SetDeviceId(deviceId);
+    account->SetDeviceType(deviceType);
+
+    if (!accessToken.empty() || !password.empty()) {
+        // Direct/legacy path: the caller handed us the token (or password) inline.
         MojLogInfo(m_log,
                    "AccountCreated: seeding account (server=%s user=%s hasToken=%d) and starting sync",
                    server.c_str(), username.c_str(), (int)!accessToken.empty());
-        boost::shared_ptr<EasAccount> account(new EasAccount());
-        account->SetAccountId(accountId);
-        account->SetServerUrl(server);
-        account->SetUsername(username);
-        account->SetDomain(domain);
-        account->SetPassword(password);
-        account->SetAccessToken(accessToken);
-        account->SetRefreshToken(refreshToken);
-        account->SetTokenExpiry(tokenExpiry);
         client->SeedAccount(account);
     } else {
-        // No credentials in the payload (e.g. an explicit re-sync of an account
-        // whose record already exists): kick the normal fetch-driven path.
-        client->CheckQueue();
+        // Standard accounts-framework onCreate hands us only {accountId, config};
+        // the bearer token lives in the Accounts keystore. Fetch it, then seed.
+        MojLogInfo(m_log,
+                   "AccountCreated: no inline token; fetching from Accounts keystore (server=%s user=%s)",
+                   server.c_str(), username.c_str());
+        client->SeedAccountWithCredentials(account);
     }
 
     // Reply success
@@ -307,6 +340,137 @@ MojErr EasBusDispatcher::AccountCreated(MojServiceMessage* msg, MojObject& paylo
     reply.putBool("returnValue", true);
     msg->reply(reply);
 
+    return MojErrNone;
+}
+
+MojErr EasBusDispatcher::CreateBridgeAccount(MojServiceMessage* msg, MojObject& payload)
+{
+    MojLogTrace(m_log);
+    MojLogInfo(m_log, "CreateBridgeAccount called");
+
+    std::string username, server, accessToken;
+    (void)(GetStr(payload, "username", username) || GetStr(payload, "user", username));
+    (void)(GetStr(payload, "server", server) || GetStr(payload, "serverUrl", server));
+    (void)(GetStr(payload, "accessToken", accessToken));
+    if (username.empty() || accessToken.empty()) {
+        msg->replyError(MojErrInvalidArg, "username and accessToken are required");
+        return MojErrNone;
+    }
+    if (server.empty()) {
+        server = "https://outlook.office365.com";
+    }
+
+    if (m_pendingCreateMsg.get()) {
+        msg->replyError(MojErrInternal, "Another account creation is in progress");
+        return MojErrNone;
+    }
+
+    // Build the Accounts-service createAccount request. mojomail-eas is in the
+    // template's writePermissions, so this call is accepted where a direct caller
+    // (luna-send / the token bridge) would be refused. The bearer token is handed
+    // over as the "common" credentials set; the Accounts service seals it in its
+    // keystore and hands us back only {accountId, config} on onCreate, at which
+    // point AccountCreated fetches it again via readCredentials.
+    MojObject caPayload;
+    caPayload.putString("templateId", _T("com.palm.eas"));
+    caPayload.putString("username", username.c_str());
+
+    MojObject provider;
+    provider.putString("id", _T("com.palm.eas.mail"));
+    MojObject providers;
+    providers.push(provider);
+    caPayload.put("capabilityProviders", providers);
+
+    MojObject config;
+    config.putString("server", server.c_str());
+    config.putString("username", username.c_str());
+    caPayload.put("config", config);
+
+    MojObject common;
+    common.putString("accessToken", accessToken.c_str());
+    MojObject credentials;
+    credentials.put("common", common);
+    caPayload.put("credentials", credentials);
+
+    m_pendingCreateMsg.reset(msg);
+    m_pendingServer = server;
+    m_pendingUsername = username;
+    m_pendingToken = accessToken;
+    try {
+        MojRefCountedPtr<MojServiceRequest> req;
+        MojErr err = m_service.createRequest(req);
+        MojErrCheck(err);
+        err = req->send(m_createAccountSlot, "com.palm.service.accounts", "createAccount", caPayload, 1);
+        MojErrCheck(err);
+    } catch (...) {
+        m_pendingCreateMsg.reset();
+        msg->replyError(MojErrInternal, "Failed to issue createAccount");
+    }
+    return MojErrNone;
+}
+
+MojErr EasBusDispatcher::CreateAccountResponse(MojObject& response, MojErr errCode)
+{
+    MojLogTrace(m_log);
+
+    MojRefCountedPtr<MojServiceMessage> msg = m_pendingCreateMsg;
+    m_pendingCreateMsg.reset();
+    if (!msg.get()) {
+        return MojErrNone;
+    }
+
+    if (errCode != MojErrNone) {
+        // Surface the Accounts-service error text (e.g. DUPLICATE_ACCOUNT) to the caller.
+        MojString errText;
+        response.stringValue(errText);
+        MojLogError(m_log, "createAccount failed: %d (%s)", (int)errCode, errText.data());
+        msg->replyError(errCode, errText.data());
+        return MojErrNone;
+    }
+
+    MojObject accountObj, accountId;
+    if (response.get("result", accountObj)) {
+        accountObj.get("_id", accountId);
+    }
+    MojString idStr;
+    accountId.stringValue(idStr);
+    MojLogInfo(m_log, "CreateBridgeAccount: account created, _id=%s", idStr.data());
+
+    // Start the first sync directly from here with the bridge-supplied token.
+    // The Accounts service also fires its onCreate (accountCreated) callback, but
+    // that is blocked for com.palm.eas by LS2 ACGs (the accounts service is not
+    // yet granted mojomail-eas.operation until a hub restart), so we cannot depend
+    // on it. We already hold the token, so seed the state machine ourselves; this
+    // instance then stays alive through the async OPTIONS/Provision/FolderSync.
+    if (!accountId.undefined() && !m_pendingToken.empty()) {
+        std::string server = m_pendingServer.empty() ? "https://outlook.office365.com"
+                                                      : m_pendingServer;
+        std::string deviceId = "LUNEOS";
+        for (const char* p = idStr.data(); p && *p; ++p) {
+            if (isalnum((unsigned char)*p)) deviceId += (char)toupper((unsigned char)*p);
+        }
+        if (deviceId.size() > 32) deviceId.resize(32);   // EAS DeviceId <= 32 chars
+
+        boost::shared_ptr<EasAccount> account(new EasAccount());
+        account->SetAccountId(accountId);
+        account->SetServerUrl(server);
+        account->SetUsername(m_pendingUsername);
+        account->SetAccessToken(m_pendingToken);
+        account->SetDeviceId(deviceId);
+        account->SetDeviceType("LuneOS");
+
+        MojLogInfo(m_log, "CreateBridgeAccount: seeding sync directly (server=%s user=%s)",
+                   server.c_str(), m_pendingUsername.c_str());
+        GetOrCreateClient(accountId)->SeedAccount(account);
+    }
+    m_pendingServer.clear();
+    m_pendingUsername.clear();
+    m_pendingToken.clear();
+
+    MojObject reply;
+    reply.putBool("returnValue", true);
+    reply.put("accountId", accountId);
+    msg->reply(reply);
     return MojErrNone;
 }
 

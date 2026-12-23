@@ -141,6 +141,14 @@ public:
 
     void Text(const std::string& text)
     {
+        // Sync-level Status (an error response like <Sync><Status>4</Status>
+        // carries the status directly under Sync, outside any Collection).
+        if (!m_inCollection && !m_inCommands &&
+            m_currentTag == EasTagCode::AirSync_Status) {
+            m_cmd.m_status = atoi(text.c_str());
+            return;
+        }
+
         // Collection-level properties
         if (m_inCollection && !m_inCommands) {
             switch (m_currentTag) {
@@ -346,10 +354,10 @@ void SyncCommand::GenerateCollectionRequest(WbxmlEncoder& encoder)
 {
     encoder.StartTag(EasTagCode::AirSync_Collection);
 
-    // Collection class (Email, Calendar, Contacts, Tasks)
-    if (!m_collectionClass.empty()) {
-        encoder.Text(EasTagCode::AirSync_Class, m_collectionClass);
-    }
+    // NOTE: the airsync:Class element is NOT sent in Sync requests for protocol
+    // 14.0+ (the server derives the class from CollectionId). Sending it makes
+    // Exchange 16.1 reject the request with Sync Status 4 (protocol error), so
+    // it is intentionally omitted.
 
     // Sync key (use "0" for initial sync)
     std::string syncKey = m_syncKey.empty() ? "0" : m_syncKey;
@@ -467,7 +475,6 @@ void SyncCommand::HandleHttpResponse(int statusCode,
 {
     MojLogInfo(s_log, "Sync HTTP response: %d, body size: %zu",
                statusCode, body.size());
-
     if (statusCode != 200) {
         char msg[64];
         snprintf(msg, sizeof(msg), "Sync failed with HTTP %d", statusCode);
@@ -552,12 +559,26 @@ void SyncCommand::ProcessSyncResponse()
             break;
     }
 
+    // A SyncKey=0 request only primes the collection: the server returns the
+    // new sync key and NO items. Detect that (the key we just sent was 0/empty)
+    // before we adopt the new key.
+    bool wasInitialSync = (m_syncKey.empty() || m_syncKey == "0");
+
     // Update sync key for next sync
     if (!m_newSyncKey.empty()) {
         m_syncKey = m_newSyncKey;
     }
 
     SaveItemsToDatabase();
+
+    // After priming, immediately issue a second Sync with the new key to fetch
+    // the actual items. Run() resets the accumulators; the follow-up's key is
+    // non-zero so this fires exactly once.
+    if (wasInitialSync && m_status == 1 && !m_newSyncKey.empty() && m_newSyncKey != "0") {
+        MojLogInfo(s_log, "Initial sync primed (new key %s); fetching items", m_newSyncKey.c_str());
+        Run();
+        return;
+    }
 
     // Notify client of sync results
     m_client.SyncComplete(m_folderServerId, m_newSyncKey, m_serverAdds, m_serverChanges,
