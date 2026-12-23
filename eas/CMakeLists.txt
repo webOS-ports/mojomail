@@ -75,6 +75,11 @@ pkg_check_modules(LIBXML2 REQUIRED libxml-2.0)
 include_directories(${LIBXML2_INCLUDE_DIRS})
 webos_add_compiler_flags(ALL ${LIBXML2_CFLAGS})
 
+# OpenSSL (libcrypto) for the OAuth2 PKCE code_verifier/challenge in EasOAuth.
+pkg_check_modules(OPENSSL REQUIRED libcrypto)
+include_directories(${OPENSSL_INCLUDE_DIRS})
+webos_add_compiler_flags(ALL ${OPENSSL_CFLAGS})
+
 find_library(ICU NAMES icuuc)
 if(ICU STREQUAL "ICU-NOTFOUND")
    message(FATAL_ERROR "Failed to find ICU4C libraries. Please install.")
@@ -114,9 +119,12 @@ target_link_libraries(mojomail-eas
     ${PMLOG_LDFLAGS}
     ${CURL_LDFLAGS}
     ${LIBXML2_LDFLAGS}
+    ${OPENSSL_LDFLAGS}
     ${Boost_LIBRARIES}
 )
 
 webos_build_program(NAME mojomail-eas)
 webos_build_system_bus_files()
 webos_build_db8_files()
+
+install(DIRECTORY files/usr/palm/public/accounts DESTINATION ${WEBOS_INSTALL_WEBOS_PREFIX}/public/)

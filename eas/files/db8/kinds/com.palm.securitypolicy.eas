@@ -1,0 +1,12 @@
+{
+	"id": "com.palm.securitypolicy.eas:1",
+	"owner": "com.palm.eas",
+	"indexes": [
+		{
+			"name": "PolicyAccount",
+			"props": [
+				{ "name": "accountId" }
+			]
+		}
+	]
+}

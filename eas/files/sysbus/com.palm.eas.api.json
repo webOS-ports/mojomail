@@ -1,0 +1,22 @@
+{
+    "mojomail-eas.operation": [
+        "com.palm.eas/ping",
+        "com.palm.eas/status",
+        "com.palm.eas/validateAccount",
+        "com.palm.eas/autoDiscover",
+        "com.palm.eas/getAuthorizeUrl",
+        "com.palm.eas/exchangeCode",
+        "com.palm.eas/accountCreated",
+        "com.palm.eas/accountEnabled",
+        "com.palm.eas/accountUpdated",
+        "com.palm.eas/accountDeleted",
+        "com.palm.eas/syncAccount",
+        "com.palm.eas/syncFolder",
+        "com.palm.eas/sendMail",
+        "com.palm.eas/moveEmail",
+        "com.palm.eas/deleteEmail",
+        "com.palm.eas/downloadAttachment",
+        "com.palm.eas/meetingResponse",
+        "com.palm.eas/searchGal"
+    ]
+}
