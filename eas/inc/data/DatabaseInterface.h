@@ -1,0 +1,84 @@
+// @@@LICENSE
+//
+//      Copyright (c) 2024 WebOS Ports Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// LICENSE@@@
+
+#ifndef DATABASEINTERFACE_H
+#define DATABASEINTERFACE_H
+
+#include "db/MojDbServiceClient.h"
+#include "core/MojObject.h"
+#include <string>
+#include <vector>
+
+/**
+ * DatabaseInterface - db8 persistence for EAS accounts/folders/policy/items.
+ *
+ * Thin wrapper around a real MojDbServiceClient (the actual db8 bus client,
+ * unmodified real db8 header — this class does NOT reimplement any Mojo ABI, it
+ * just calls through). Every method is async (Luna bus round trip), following the
+ * db8 Signal/Slot convention used throughout this codebase family (see
+ * mojomail-imap's MojoDatabase.cpp for the reference pattern): callers own a
+ * MojDbClient::Signal::Slot<T> bound to a response handler and pass it as
+ * Signal::SlotRef.
+ *
+ * Uses plain std::vector<MojObject> rather than MojObject::ObjectVec — our
+ * from-scratch, ABI-correct compat/core/MojObject.h does not define ObjectVec
+ * (that typedef belongs to openwebos/db8's differently-shaped MojObject, which is
+ * NOT what the real 2011 libmojocore.so implements — see compat/core/MojObject.h's
+ * header comment for the full story). MojDbServiceClient's put/get/del/merge take
+ * a plain (const MojObject* begin, const MojObject* end) range, so a
+ * std::vector<MojObject> works directly via vec.data()/vec.data()+vec.size().
+ */
+class DatabaseInterface
+{
+public:
+    typedef MojDbClient::Signal Signal;
+
+    DatabaseInterface(MojDbServiceClient& dbClient);
+    virtual ~DatabaseInterface() {}
+
+    // Account (kind com.palm.eas.account:1). SaveAccount upserts: EasAccount::
+    // ToDatabase() includes _id once known, so put() acts as an update; the first
+    // save (no _id yet) creates the record and db8 assigns one.
+    virtual MojErr GetAccount(Signal::SlotRef slot, const MojObject& accountId);
+    virtual MojErr SaveAccount(Signal::SlotRef slot, const MojObject& accountObj);
+
+    // Folders (kind com.palm.folder.eas:1)
+    virtual MojErr SaveFolders(Signal::SlotRef slot, const std::vector<MojObject>& folders);
+    virtual MojErr DeleteFolderByServerId(Signal::SlotRef slot, const MojObject& accountId,
+                                          const std::string& serverId);
+
+    // Security policy (kind com.palm.securitypolicy.eas:1)
+    virtual MojErr SavePolicy(Signal::SlotRef slot, const MojObject& policyObj);
+
+    // Items — emails/contacts/calendar events/tasks, kind already set on each
+    // object by the relevant adapter (EasEmailAdapter etc.) before being passed in.
+    virtual MojErr PutItems(Signal::SlotRef slot, const std::vector<MojObject>& items);
+
+    // One query, one async round trip for every delete in a sync batch — builds a
+    // "serverId in [...]" query (MojDbQuery supports an array-valued OpEq for this;
+    // see MojDbQuery::MatchOp::definesOrder()'s TypeArray check) rather than firing
+    // one request per deleted item, which would need one Signal::Slot per item.
+    virtual MojErr DeleteItemsByServerIds(Signal::SlotRef slot, const MojObject& folderId,
+                                          const std::vector<std::string>& serverIds,
+                                          const MojChar* kindId);
+
+protected:
+    MojDbServiceClient& m_dbClient;
+};
+
+#endif
