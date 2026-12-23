@@ -1,5 +1,11 @@
-# mojomail-eas
+Mojomail-EAS
+============
+Summary
+-------
+Exchange ActiveSync (EAS) sync transport for webOS.
 
+Description
+-----------
 Exchange ActiveSync (EAS) email transport for webOS.
 
 ## Overview
