@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=com.palm.eas
+Exec=@WEBOS_INSTALL_BINDIR@/mojomail-eas -c '{"log": {"appender": {"type": "syslog"}, "levels": {"com.palm.eas": "info", "com.palm.eas.client": "info", "com.palm.eas.command": "info", "com.palm.mail.activity": "info", "com.palm.mail.validator": "info"}}}'
+Type=dynamic

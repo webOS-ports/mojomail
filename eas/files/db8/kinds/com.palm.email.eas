@@ -1,0 +1,21 @@
+{
+	"id": "com.palm.email.eas:1",
+	"owner": "com.palm.email",
+	"extends": ["com.palm.email:1"],
+	"indexes": [
+		{
+			"name": "EmailByServer",
+			"props": [
+				{ "name": "folderId" },
+				{ "name": "serverId" }
+			]
+		},
+		{
+			"name": "FolderTimestamp",
+			"props": [
+				{ "name": "folderId" },
+				{ "name": "timestamp" }
+			]
+		}
+	]
+}

@@ -1,0 +1,13 @@
+{
+    "com.palm.eas": [
+        "accountsservice.management",
+        "accountsservice.operation",
+        "activity.operation",
+        "activity.query",
+        "database.operation",
+        "filecache.operation",
+        "mojomail-eas.operation",
+        "networkconnection.query",
+        "tempdatabase.operation"
+    ]
+}

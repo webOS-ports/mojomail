@@ -1,0 +1,109 @@
+// @@@LICENSE
+//
+//      Copyright (c) 2024 WebOS Ports Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// LICENSE@@@
+
+#include "data/DatabaseInterface.h"
+#include "db/MojDbQuery.h"
+
+DatabaseInterface::DatabaseInterface(MojDbServiceClient& dbClient)
+    : m_dbClient(dbClient)
+{
+}
+
+MojErr DatabaseInterface::GetAccount(Signal::SlotRef slot, const MojObject& accountId)
+{
+    // com.palm.eas.account:1's own _id is internal to us; accountId (the generic
+    // com.palm.account:1 reference passed in from Luna messages like
+    // accountCreated) is a separate indexed field ("AccountChanges" index) — so
+    // this is a query by that field, not a direct get-by-_id. Matches
+    // mojomail-imap's MojoDatabase::GetAccount exactly.
+    MojDbQuery query;
+    MojErr err = query.from("com.palm.eas.account:1");
+    MojErrCheck(err);
+    err = query.where("accountId", MojDbQuery::OpEq, accountId);
+    MojErrCheck(err);
+
+    return m_dbClient.find(slot, query);
+}
+
+MojErr DatabaseInterface::SaveAccount(Signal::SlotRef slot, const MojObject& accountObj)
+{
+    return m_dbClient.put(slot, &accountObj, &accountObj + 1);
+}
+
+MojErr DatabaseInterface::SaveFolders(Signal::SlotRef slot, const std::vector<MojObject>& folders)
+{
+    if (folders.empty()) {
+        return MojErrNone;
+    }
+    return m_dbClient.put(slot, folders.data(), folders.data() + folders.size());
+}
+
+MojErr DatabaseInterface::DeleteFolderByServerId(Signal::SlotRef slot, const MojObject& accountId,
+                                                 const std::string& serverId)
+{
+    MojDbQuery query;
+    MojErr err = query.from("com.palm.folder.eas:1");
+    MojErrCheck(err);
+    err = query.where("accountId", MojDbQuery::OpEq, accountId);
+    MojErrCheck(err);
+
+    MojString serverIdStr;
+    err = serverIdStr.assign(serverId.c_str());
+    MojErrCheck(err);
+    err = query.where("serverId", MojDbQuery::OpEq, MojObject(serverIdStr));
+    MojErrCheck(err);
+
+    return m_dbClient.del(slot, query);
+}
+
+MojErr DatabaseInterface::SavePolicy(Signal::SlotRef slot, const MojObject& policyObj)
+{
+    return m_dbClient.put(slot, &policyObj, &policyObj + 1);
+}
+
+MojErr DatabaseInterface::PutItems(Signal::SlotRef slot, const std::vector<MojObject>& items)
+{
+    if (items.empty()) {
+        return MojErrNone;
+    }
+    return m_dbClient.put(slot, items.data(), items.data() + items.size());
+}
+
+MojErr DatabaseInterface::DeleteItemsByServerIds(Signal::SlotRef slot, const MojObject& folderId,
+                                                 const std::vector<std::string>& serverIds,
+                                                 const MojChar* kindId)
+{
+    MojDbQuery query;
+    MojErr err = query.from(kindId);
+    MojErrCheck(err);
+    err = query.where("folderId", MojDbQuery::OpEq, folderId);
+    MojErrCheck(err);
+
+    MojObject serverIdArray(MojObject::TypeArray);
+    for (size_t i = 0; i < serverIds.size(); ++i) {
+        MojString s;
+        err = s.assign(serverIds[i].c_str());
+        MojErrCheck(err);
+        err = serverIdArray.push(MojObject(s));
+        MojErrCheck(err);
+    }
+    err = query.where("serverId", MojDbQuery::OpEq, serverIdArray);
+    MojErrCheck(err);
+
+    return m_dbClient.del(slot, query);
+}

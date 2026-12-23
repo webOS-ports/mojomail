@@ -1,0 +1,33 @@
+{
+	"id": "com.palm.eas.account:1",
+	"owner": "com.palm.eas",
+	"extends": ["com.palm.mail.account:1"],
+	"sync": true,
+	"indexes": [
+		{
+			"name": "AccountId",
+			"props": [
+				{ "name": "accountId" }
+			]
+		}
+	],
+	"revSets": [
+		{
+			"name": "EasConfigRev",
+			"props": [
+				{ "name": "syncFrequencyMins" },
+				{ "name": "syncWindowDays" },
+				{ "name": "username" },
+				{ "name": "domain" },
+				{ "name": "serverUrl" },
+				{ "name": "deviceId" },
+				{ "name": "deviceType" },
+				{ "name": "protocolVersion" },
+				{ "name": "policyKey" },
+				{ "name": "calendarEnabled" },
+				{ "name": "contactsEnabled" },
+				{ "name": "tasksEnabled" }
+			]
+		}
+	]
+}

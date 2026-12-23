@@ -1,0 +1,13 @@
+{
+    "exeName":"@WEBOS_INSTALL_BINDIR@/mojomail-eas",
+    "trustLevel": "oem",
+    "type": "regular",
+    "allowedNames": ["com.palm.eas"],
+    "permissions": [
+        {
+            "service":"com.palm.eas",
+            "inbound":["*"],
+            "outbound":["*"]
+        }
+    ]
+}

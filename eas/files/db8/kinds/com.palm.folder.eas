@@ -1,0 +1,14 @@
+{
+	"id": "com.palm.folder.eas:1",
+	"owner": "com.palm.eas",
+	"extends": ["com.palm.folder:1"],
+	"indexes": [
+		{
+			"name": "FolderByServer",
+			"props": [
+				{ "name": "accountId" },
+				{ "name": "serverId" }
+			]
+		}
+	]
+}
