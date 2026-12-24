@@ -21,7 +21,7 @@
 #include <cstring>
 
 const char* const EasTaskAdapter::EAS_TASK_KIND = "com.palm.task:1";
-const char* const EasTaskAdapter::SERVER_ID = "easServerId";
+const char* const EasTaskAdapter::SERVER_ID = "serverId";
 
 EasTaskAdapter::EasTaskAdapter()
 {
@@ -77,10 +77,14 @@ void EasTaskAdapter::ParseFromEas(const MojObject& easData, MojObject& dbObj)
         dbObj.putInt("completedDate", ts);
     }
 
-    // Importance (0=low, 1=normal, 2=high)
+    // Importance (EAS: 0=low, 1=normal, 2=high). The com.palm.task:1 schema
+    // requires an INTEGER priority with enum [1=High, 2=Normal, 3=Low]; writing
+    // a string here fails schema validation (MojErr -985).
     MojInt64 importance = 1;
     if (easData.get("importance", importance)) {
-        dbObj.putString("priority", ConvertImportance(importance).c_str());
+        dbObj.putInt("priority", ConvertImportance(static_cast<int>(importance)));
+    } else {
+        dbObj.putInt("priority", 2);  // Normal — priority is a required property
     }
 
     // Complete status
@@ -168,10 +172,10 @@ void EasTaskAdapter::SerializeToEas(const MojObject& dbObj, MojObject& easData)
         easData.putString("dateCompleted", FormatEasDate(completedDate).c_str());
     }
 
-    // Priority
-    MojString priority;
-    if (dbObj.get("priority", priority, found) == MojErrNone && found) {
-        easData.putInt("importance", ConvertPriority(priority.data()));
+    // Priority (webOS integer enum: 1=High, 2=Normal, 3=Low)
+    MojInt64 priority = 2;
+    if (dbObj.get("priority", priority)) {
+        easData.putInt("importance", ConvertPriority(static_cast<int>(priority)));
     }
 
     // Completed
@@ -239,18 +243,24 @@ std::string EasTaskAdapter::FormatEasDate(MojInt64 timestamp)
     return buf;
 }
 
-std::string EasTaskAdapter::ConvertImportance(int importance)
+// EAS importance (0=low, 1=normal, 2=high) -> webOS task priority (1=High,
+// 2=Normal, 3=Low).
+int EasTaskAdapter::ConvertImportance(int importance)
 {
     switch (importance) {
-        case 0: return "low";
-        case 2: return "high";
-        default: return "normal";
+        case 0: return 3;  // low  -> Low
+        case 2: return 1;  // high -> High
+        default: return 2; // normal -> Normal
     }
 }
 
-int EasTaskAdapter::ConvertPriority(const std::string& priority)
+// webOS task priority (1=High, 2=Normal, 3=Low) -> EAS importance (0=low,
+// 1=normal, 2=high).
+int EasTaskAdapter::ConvertPriority(int priority)
 {
-    if (priority == "low") return 0;
-    if (priority == "high") return 2;
-    return 1;  // normal
+    switch (priority) {
+        case 1: return 2;  // High -> high
+        case 3: return 0;  // Low  -> low
+        default: return 1; // Normal -> normal
+    }
 }

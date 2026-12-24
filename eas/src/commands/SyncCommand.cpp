@@ -846,8 +846,12 @@ SyncCommand::SyncCommand(EasClient& client, const MojObject& folderId)
     , m_getChanges(true)
     , m_status(0)
     , m_moreAvailable(false)
+    , m_taskListResolved(false)
     , m_putItemsSlot(this, &SyncCommand::PutItemsResponse)
     , m_deleteItemsSlot(this, &SyncCommand::DeleteItemsResponse)
+    , m_getTaskListSlot(this, &SyncCommand::GetTaskListResponse)
+    , m_createTaskListSlot(this, &SyncCommand::CreateTaskListResponse)
+    , m_updateFolderSyncKeySlot(this, &SyncCommand::UpdateFolderSyncKeyResponse)
 {
     // (slots declared last in the header, initialized last here too — matches
     // declaration order, avoids a -Wreorder warning)
@@ -953,9 +957,30 @@ void SyncCommand::GenerateOptions(WbxmlEncoder& encoder)
 {
     encoder.StartTag(EasTagCode::AirSync_Options);
 
-    // Filter type (how much history to sync)
-    if (m_filterType != Filter_All) {
-        encoder.TextInt(EasTagCode::AirSync_FilterType, static_cast<int>(m_filterType));
+    // Filter type (how much history to sync). The set of valid FilterType values
+    // is class-specific in EAS; sending one that is invalid for the collection's
+    // class makes Exchange reject the whole Sync with Status 4 (protocol error):
+    //   - Email:                 0-5 all valid
+    //   - Calendar:              only 0,4,5,6,7 (the day-granularity 1,2,3 are
+    //                            rejected). Future events sync regardless of the
+    //                            filter, so mapping an invalid value to "all" is
+    //                            safe.
+    //   - Contacts/Tasks/Notes:  filtering is unsupported; ANY non-zero FilterType
+    //                            is rejected.
+    // Compute an effective filter that is legal for this collection's class.
+    FilterType effFilter = m_filterType;
+    if (m_collectionClass == "Contacts" || m_collectionClass == "Tasks" ||
+        m_collectionClass == "Notes") {
+        effFilter = Filter_All;
+    } else if (m_collectionClass == "Calendar") {
+        if (effFilter == Filter_1Day || effFilter == Filter_3Days ||
+            effFilter == Filter_1Week) {
+            effFilter = Filter_All;
+        }
+    }
+
+    if (effFilter != Filter_All) {
+        encoder.TextInt(EasTagCode::AirSync_FilterType, static_cast<int>(effFilter));
     }
 
     // Body preference (protocol 12.0+)
@@ -1154,11 +1179,33 @@ void SyncCommand::SaveItemsToDatabase()
         return;
     }
 
+    const bool haveUpserts = !m_serverAdds.empty() || !m_serverChanges.empty();
+
+    // Tasks (com.palm.task:1) carry a required taskListId. Resolve the account's
+    // single EAS task list once (find, else create) before the first store; the
+    // response handlers re-enter SaveItemsToDatabase() with m_taskListId set.
+    if (m_collectionClass == "Tasks" && haveUpserts && !m_taskListResolved) {
+        MojErr err = db->GetTaskList(m_getTaskListSlot, GetClient().GetAccountId());
+        if (err != MojErrNone) {
+            MojLogError(s_log, "GetTaskList failed to issue request: %d", (int)err);
+            m_taskListResolved = true;  // give up resolving; store will log any failure
+        } else {
+            return;  // resume in GetTaskListResponse()
+        }
+    }
+
     std::vector<MojObject> upserts;
     upserts.reserve(m_serverAdds.size() + m_serverChanges.size());
     upserts.insert(upserts.end(), m_serverAdds.begin(), m_serverAdds.end());
     upserts.insert(upserts.end(), m_serverChanges.begin(), m_serverChanges.end());
 
+    // Stamp the resolved task list onto every task so it satisfies the
+    // com.palm.task:1 required-property schema.
+    if (m_collectionClass == "Tasks" && !m_taskListId.undefined()) {
+        for (size_t i = 0; i < upserts.size(); ++i) {
+            upserts[i].put("taskListId", m_taskListId);
+        }
+    }
     if (!upserts.empty()) {
         MojErr err = db->PutItems(m_putItemsSlot, upserts);
         if (err != MojErrNone) {
@@ -1174,9 +1221,11 @@ void SyncCommand::SaveItemsToDatabase()
         if (m_collectionClass == "Email") {
             kind = "com.palm.email.eas:1";
         } else if (m_collectionClass == "Calendar") {
-            kind = "com.palm.calendarevent:1";
+            // Must match the subkind BuildDbObject writes (EasEventAdapter), whose
+            // EventByServer index is [folderId, serverId] — the delete query's keys.
+            kind = "com.palm.calendarevent.eas:1";
         } else if (m_collectionClass == "Contacts") {
-            kind = "com.palm.contact:1";
+            kind = "com.palm.contact.eas:1";
         } else if (m_collectionClass == "Tasks") {
             kind = "com.palm.task:1";
         }
@@ -1189,11 +1238,24 @@ void SyncCommand::SaveItemsToDatabase()
             }
         }
     }
+
+    // Persist the advanced syncKey onto the folder record. Without this the key
+    // lives only in memory (EasClient::SyncComplete) and every service restart
+    // reloads the folder with an empty key, re-priming from scratch and
+    // duplicating every item. Issued alongside the PutItems above: both pending
+    // async requests keep this command alive until their callbacks fire (the
+    // same reason the item put safely outlives ProcessSyncResponse's Complete()).
+    // Only a real, non-initial key is worth storing.
+    if (!m_syncKey.empty() && m_syncKey != "0") {
+        MojErr err = db->UpdateFolderSyncKey(m_updateFolderSyncKeySlot, m_folderId, m_syncKey);
+        if (err != MojErrNone) {
+            MojLogError(s_log, "UpdateFolderSyncKey failed to issue request: %d", (int)err);
+        }
+    }
 }
 
 MojErr SyncCommand::PutItemsResponse(MojObject& response, MojErr errCode)
 {
-    (void)response;
     if (errCode != MojErrNone) {
         MojLogError(s_log, "PutItems failed: %d", (int)errCode);
     } else {
@@ -1210,5 +1272,84 @@ MojErr SyncCommand::DeleteItemsResponse(MojObject& response, MojErr errCode)
     } else {
         MojLogDebug(s_log, "Items deleted from database");
     }
+    return MojErrNone;
+}
+
+MojErr SyncCommand::UpdateFolderSyncKeyResponse(MojObject& response, MojErr errCode)
+{
+    (void)response;
+    if (errCode != MojErrNone) {
+        MojLogError(s_log, "UpdateFolderSyncKey failed: %d", (int)errCode);
+    } else {
+        MojLogDebug(s_log, "Folder syncKey persisted");
+    }
+    return MojErrNone;
+}
+
+// Find query on the account's EAS task list. If one exists, cache its _id and
+// resume the store; otherwise create one (CreateTaskListResponse resumes).
+MojErr SyncCommand::GetTaskListResponse(MojObject& response, MojErr errCode)
+{
+    if (errCode != MojErrNone) {
+        MojLogError(s_log, "GetTaskList failed: %d", (int)errCode);
+        m_taskListResolved = true;  // store anyway; a failure will be logged
+        SaveItemsToDatabase();
+        return MojErrNone;
+    }
+
+    MojObject results;
+    MojObject first;
+    if (response.get("results", results) && results.at(0, first)) {
+        MojObject id;
+        if (first.get("_id", id)) {
+            m_taskListId = id;
+        }
+        m_taskListResolved = true;
+        MojLogInfo(s_log, "Using existing EAS task list for Tasks sync");
+        SaveItemsToDatabase();
+        return MojErrNone;
+    }
+
+    // No task list yet — create one for this account.
+    DatabaseInterface* db = GetClient().GetDatabaseInterface().get();
+    if (!db) {
+        m_taskListResolved = true;
+        return MojErrNone;
+    }
+
+    MojObject taskList;
+    taskList.putString("_kind", "com.palm.tasklist.eas:1");
+    taskList.putString("name", "Tasks");
+    taskList.put("accountId", GetClient().GetAccountId());
+
+    std::vector<MojObject> items;
+    items.push_back(taskList);
+    MojErr err = db->PutItems(m_createTaskListSlot, items);
+    if (err != MojErrNone) {
+        MojLogError(s_log, "Create task list failed to issue request: %d", (int)err);
+        m_taskListResolved = true;
+        SaveItemsToDatabase();
+    }
+    return MojErrNone;
+}
+
+MojErr SyncCommand::CreateTaskListResponse(MojObject& response, MojErr errCode)
+{
+    if (errCode != MojErrNone) {
+        MojLogError(s_log, "Create task list failed: %d", (int)errCode);
+    } else {
+        // db8 put returns results[].id (not _id).
+        MojObject results;
+        MojObject first;
+        if (response.get("results", results) && results.at(0, first)) {
+            MojObject id;
+            if (first.get("id", id)) {
+                m_taskListId = id;
+                MojLogInfo(s_log, "Created EAS task list for Tasks sync");
+            }
+        }
+    }
+    m_taskListResolved = true;
+    SaveItemsToDatabase();
     return MojErrNone;
 }

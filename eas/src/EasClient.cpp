@@ -28,6 +28,9 @@
 #include "commands/SyncCommand.h"
 #include "commands/PingCommand.h"
 
+#include <cstring>
+#include <string>
+
 using namespace boost;
 using namespace std;
 
@@ -73,6 +76,8 @@ EasClient::EasClient(MojLunaService* service,
     , m_saveAccountSlot(this, &EasClient::SaveAccountResponse)
     , m_saveAccountSlot2(this, &EasClient::SaveAccountResponse)
     , m_readCredsSlot(this, &EasClient::ReadCredentialsResponse)
+    , m_getAccountInfoSlot(this, &EasClient::GetAccountInfoResponse)
+    , m_modifyCapsSlot(this, &EasClient::ModifyCapabilitiesResponse)
     , m_delEmailsSlot(this, &EasClient::PurgeResponse)
     , m_delFoldersSlot(this, &EasClient::PurgeResponse)
     , m_delAccountSlot(this, &EasClient::PurgeResponse)
@@ -646,6 +651,11 @@ void EasClient::SeedAccount(const boost::shared_ptr<EasAccount>& account)
     m_seedAccount = account;
     SetState(State_GettingAccount);
     GetAccountFromDatabase();
+
+    // Independently (does not touch the sync state machine): make sure this
+    // account advertises the REMOTECONTACTS capability so GAL lookups work in the
+    // Compose UI. No-ops if the capability is already present.
+    EnsureRemoteContactsCapability();
 }
 
 void EasClient::SeedAccountWithCredentials(const boost::shared_ptr<EasAccount>& account)
@@ -709,6 +719,120 @@ MojErr EasClient::ReadCredentialsResponse(MojObject& response, MojErr errCode)
 
     MojLogInfo(m_log, "Credentials fetched; seeding account %s", m_accountIdString.c_str());
     SeedAccount(m_account);
+    return MojErrNone;
+}
+
+void EasClient::EnsureRemoteContactsCapability()
+{
+    MojLogTrace(m_log);
+
+    if (m_accountId.undefined()) {
+        return;
+    }
+
+    // Ask the Accounts service for the account record (templateId +
+    // capabilityProviders). GetAccountInfoResponse decides whether a modifyAccount
+    // is needed. This is best-effort: any failure is logged and ignored.
+    MojObject payload;
+    payload.put("accountId", m_accountId);
+    try {
+        SendRequest(m_getAccountInfoSlot, "com.palm.service.accounts", "getAccountInfo", payload);
+    } catch (const std::exception& e) {
+        MojLogWarning(m_log, "EnsureRemoteContactsCapability: getAccountInfo send failed: %s", e.what());
+    }
+}
+
+MojErr EasClient::GetAccountInfoResponse(MojObject& response, MojErr errCode)
+{
+    MojLogTrace(m_log);
+
+    if (errCode != MojErrNone) {
+        // Account may not exist yet (first login, before createAccount completes);
+        // a later seed will retry. Nothing to do here.
+        MojLogInfo(m_log, "getAccountInfo unavailable (%d); skipping GAL capability check",
+                   (int)errCode);
+        return MojErrNone;
+    }
+
+    // Reply shape: { returnValue: true, result: { templateId, capabilityProviders:[...] } }
+    MojObject account;
+    if (!response.get("result", account)) {
+        account = response;
+    }
+
+    bool haveRemoteContacts = false;
+    MojObject providers;
+    MojObject newProviders(MojObject::TypeArray);
+    if (account.get("capabilityProviders", providers)) {
+        for (MojObject::ConstArrayIterator it = providers.arrayBegin();
+             it != providers.arrayEnd(); ++it) {
+            MojString cap;
+            bool found = false;
+            if (it->get("capability", cap, found) == MojErrNone && found &&
+                strcmp(cap.data(), "REMOTECONTACTS") == 0) {
+                haveRemoteContacts = true;
+            }
+            MojString id;
+            found = false;
+            if (it->get("id", id, found) == MojErrNone && found && id.length() > 0) {
+                // Carry the existing provider ids forward — modifyAccount replaces
+                // the whole set, so dropping them would disable MAIL.
+                MojObject p;
+                p.putString("id", id.data());
+                newProviders.push(p);
+            }
+        }
+    }
+
+    if (haveRemoteContacts) {
+        MojLogInfo(m_log, "GAL capability already present for account %s", m_accountIdString.c_str());
+        return MojErrNone;
+    }
+
+    // Derive the REMOTECONTACTS provider id from the templateId (both the
+    // com.palm.eas and com.palm.eas.bridge templates name it "<templateId>.remotecontacts").
+    MojString templateId;
+    bool found = false;
+    account.get("templateId", templateId, found);
+    if (!found || templateId.length() == 0) {
+        MojLogWarning(m_log, "getAccountInfo: no templateId; cannot add GAL capability");
+        return MojErrNone;
+    }
+    std::string rcId = std::string(templateId.data()) + ".remotecontacts";
+
+    MojObject rcProvider;
+    rcProvider.putString("id", rcId.c_str());
+    newProviders.push(rcProvider);
+
+    MojObject object;
+    object.put("capabilityProviders", newProviders);
+    MojObject payload;
+    payload.put("accountId", m_accountId);
+    payload.put("object", object);
+
+    MojLogInfo(m_log, "Adding REMOTECONTACTS capability (%s) to account %s so GAL appears in Compose",
+               rcId.c_str(), m_accountIdString.c_str());
+    try {
+        SendRequest(m_modifyCapsSlot, "com.palm.service.accounts", "modifyAccount", payload);
+    } catch (const std::exception& e) {
+        MojLogWarning(m_log, "EnsureRemoteContactsCapability: modifyAccount send failed: %s", e.what());
+    }
+    return MojErrNone;
+}
+
+MojErr EasClient::ModifyCapabilitiesResponse(MojObject& response, MojErr errCode)
+{
+    MojLogTrace(m_log);
+
+    if (errCode != MojErrNone) {
+        MojString err;
+        response.stringValue(err);
+        MojLogWarning(m_log, "modifyAccount (add REMOTECONTACTS) failed: %d (%s)",
+                      (int)errCode, err.data());
+    } else {
+        MojLogInfo(m_log, "REMOTECONTACTS capability added for account %s; GAL now available in Compose",
+                   m_accountIdString.c_str());
+    }
     return MojErrNone;
 }
 

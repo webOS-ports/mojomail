@@ -77,9 +77,20 @@ public:
     virtual MojErr GetFolders(Signal::SlotRef slot, const MojObject& accountId);
     virtual MojErr DeleteFolderByServerId(Signal::SlotRef slot, const MojObject& accountId,
                                           const std::string& serverId);
+    // Persist a folder's advanced syncKey (merge, so the folder's other fields
+    // are preserved). Without this the key lives only in memory and every
+    // restart re-primes the folder from scratch, re-downloading & duplicating
+    // every item.
+    virtual MojErr UpdateFolderSyncKey(Signal::SlotRef slot, const MojObject& folderId,
+                                       const std::string& syncKey);
 
     // Security policy (kind com.palm.securitypolicy.eas:1)
     virtual MojErr SavePolicy(Signal::SlotRef slot, const MojObject& policyObj);
+
+    // Task list (kind com.palm.tasklist.eas:1). EAS tasks (com.palm.task:1)
+    // require a taskListId; SyncCommand find-or-creates the account's single
+    // EAS task list via this query (the kind indexes accountId).
+    virtual MojErr GetTaskList(Signal::SlotRef slot, const MojObject& accountId);
 
     // Items — emails/contacts/calendar events/tasks, kind already set on each
     // object by the relevant adapter (EasEmailAdapter etc.) before being passed in.

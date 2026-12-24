@@ -80,6 +80,30 @@ MojErr DatabaseInterface::GetFolders(Signal::SlotRef slot, const MojObject& acco
     return m_dbClient.find(slot, query);
 }
 
+MojErr DatabaseInterface::UpdateFolderSyncKey(Signal::SlotRef slot, const MojObject& folderId,
+                                              const std::string& syncKey)
+{
+    MojObject obj;
+    MojErr err = obj.put("_id", folderId);
+    MojErrCheck(err);
+    err = obj.putString("syncKey", syncKey.c_str());
+    MojErrCheck(err);
+
+    // merge (not put) so the folder's serverId/type/displayName/etc. survive.
+    return m_dbClient.merge(slot, &obj, &obj + 1);
+}
+
+MojErr DatabaseInterface::GetTaskList(Signal::SlotRef slot, const MojObject& accountId)
+{
+    MojDbQuery query;
+    MojErr err = query.from("com.palm.tasklist.eas:1");
+    MojErrCheck(err);
+    err = query.where("accountId", MojDbQuery::OpEq, accountId);
+    MojErrCheck(err);
+
+    return m_dbClient.find(slot, query);
+}
+
 MojErr DatabaseInterface::DeleteByAccountId(Signal::SlotRef slot, const MojChar* kindId,
                                             const MojObject& accountId)
 {

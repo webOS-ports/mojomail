@@ -1343,14 +1343,28 @@ MojErr EasBusDispatcher::SendMail(MojServiceMessage* msg, MojObject& payload)
         return MojErrNone;
     }
 
+    // Two shapes are accepted: the Email app's compose path hands the whole
+    // com.palm.email object inline as "email" (body in parts[].content); the
+    // outbox/db path passes "emailId"/"id" to be loaded (and deleted) from db8.
+    MojObject emailObj;
+    bool haveInline = payload.get("email", emailObj) &&
+                      emailObj.type() == MojObject::TypeObject;
+
     MojObject emailId;
-    if (!payload.get("emailId", emailId) && !payload.get("id", emailId)) {
-        msg->replyError(MojErrInvalidArg, "Missing emailId");
+    bool haveId = payload.get("emailId", emailId) || payload.get("id", emailId);
+
+    if (!haveInline && !haveId) {
+        msg->replyError(MojErrInvalidArg, "Missing emailId or email");
         return MojErrNone;
     }
 
     MojRefCountedPtr<EasClient> client = GetOrCreateClient(accountId);
-    MojRefCountedPtr<EasCommand> cmd(new SendMailCommand(*client, msg, emailId));
+    MojRefCountedPtr<EasCommand> cmd;
+    if (haveInline) {
+        cmd.reset(new SendMailCommand(*client, msg, emailObj, true));
+    } else {
+        cmd.reset(new SendMailCommand(*client, msg, emailId));
+    }
     client->QueueCommand(cmd);
     return MojErrNone;
 }

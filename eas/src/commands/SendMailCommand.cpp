@@ -98,6 +98,21 @@ SendMailCommand::SendMailCommand(EasClient& client, MojServiceMessage* msg,
                                  const MojObject& emailId)
     : EasNetworkCommand(client, EasCommandType::SendMail)
     , m_emailId(emailId)
+    , m_haveInline(false)
+    , m_msg(msg)
+    , m_replied(false)
+    , m_httpStatus(0)
+    , m_sendStatus(0)
+    , m_getEmailSlot(this, &SendMailCommand::GetEmailResponse)
+    , m_deleteEmailSlot(this, &SendMailCommand::DeleteEmailResponse)
+{
+}
+
+SendMailCommand::SendMailCommand(EasClient& client, MojServiceMessage* msg,
+                                 const MojObject& email, bool inlineEmail)
+    : EasNetworkCommand(client, EasCommandType::SendMail)
+    , m_inlineEmail(email)
+    , m_haveInline(inlineEmail)
     , m_msg(msg)
     , m_replied(false)
     , m_httpStatus(0)
@@ -136,6 +151,14 @@ void SendMailCommand::Run()
 {
     MojLogInfo(s_log, "Running SendMail command");
     m_running = true;
+
+    // Inline path: the email object was handed to us directly (compose), so
+    // there is nothing to load from (or delete in) db8 -- build and send it.
+    if (m_haveInline) {
+        MojRefCountedPtr<EasCommand> selfRef(this);
+        SendBuiltEmail(m_inlineEmail);
+        return;
+    }
 
     if (m_emailId.undefined()) {
         ReplyFail(MailError::INTERNAL_ERROR, "Missing emailId");
@@ -184,11 +207,17 @@ MojErr SendMailCommand::GetEmailResponse(MojObject& response, MojErr errCode)
         return MojErrNone;
     }
 
+    SendBuiltEmail(email);
+    return MojErrNone;
+}
+
+void SendMailCommand::SendBuiltEmail(const MojObject& email)
+{
     std::string mime;
     if (!BuildMime(email, mime)) {
         ReplyFail(MailError::INTERNAL_ERROR, "Failed to build message");
         Complete();
-        return MojErrNone;
+        return;
     }
 
     // Choose the wire format by negotiated protocol version.
@@ -210,23 +239,26 @@ MojErr SendMailCommand::GetEmailResponse(MojObject& response, MojErr errCode)
                  m_httpStatus, m_sendStatus);
         ReplyFail(MailError::INTERNAL_ERROR, buf);
         Complete();
-        return MojErrNone;
+        return;
     }
 
-    MojLogInfo(s_log, "SendMail succeeded; removing local copy");
+    MojLogInfo(s_log, "SendMail succeeded");
     ReplyOk();
 
-    // Best-effort delete of the outbox/draft copy now the server has the message.
-    // The delete slot keeps this command alive for its response (same pattern as
+    // Best-effort delete of the outbox/draft copy now the server has the message
+    // -- only for the db path (the inline/compose path has no stored copy). The
+    // delete slot keeps this command alive for its response (same pattern as
     // SyncCommand's fire-and-forget db writes), so Complete() here is safe.
-    DatabaseInterface* db = GetClient().GetDatabaseInterface().get();
-    if (db) {
-        std::vector<MojObject> ids;
-        ids.push_back(m_emailId);
-        (void)db->DeleteByIds(m_deleteEmailSlot, EasEmailAdapter::EAS_EMAIL_KIND, ids);
+    if (!m_haveInline && !m_emailId.undefined()) {
+        MojLogInfo(s_log, "Removing local outbox copy");
+        DatabaseInterface* db = GetClient().GetDatabaseInterface().get();
+        if (db) {
+            std::vector<MojObject> ids;
+            ids.push_back(m_emailId);
+            (void)db->DeleteByIds(m_deleteEmailSlot, EasEmailAdapter::EAS_EMAIL_KIND, ids);
+        }
     }
     Complete();
-    return MojErrNone;
 }
 
 MojErr SendMailCommand::DeleteEmailResponse(MojObject& response, MojErr errCode)
@@ -302,11 +334,19 @@ bool SendMailCommand::BuildMime(const MojObject& email, std::string& mimeOut)
              it != parts.arrayEnd(); ++it) {
             std::string type = GetStrField(*it, "type");
             if (type == "body") {
-                std::string path = GetStrField(*it, "path");
                 std::string mt = GetStrField(*it, "mimeType");
                 if (!mt.empty()) bodyMime = mt;
-                if (!path.empty()) {
-                    (void)ReadFileToString(path, body);
+                // Compose hands the body inline as parts[].content; the
+                // outbox/db path stores it on disk as parts[].path. Prefer
+                // inline content, fall back to the file.
+                std::string content = GetStrField(*it, "content");
+                if (!content.empty()) {
+                    body = content;
+                } else {
+                    std::string path = GetStrField(*it, "path");
+                    if (!path.empty()) {
+                        (void)ReadFileToString(path, body);
+                    }
                 }
                 break;
             }

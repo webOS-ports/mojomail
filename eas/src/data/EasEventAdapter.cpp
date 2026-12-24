@@ -20,8 +20,8 @@
 #include <ctime>
 #include <cstring>
 
-const char* const EasEventAdapter::EAS_EVENT_KIND = "com.palm.calendarevent:1";
-const char* const EasEventAdapter::SERVER_ID = "easServerId";
+const char* const EasEventAdapter::EAS_EVENT_KIND = "com.palm.calendarevent.eas:1";
+const char* const EasEventAdapter::SERVER_ID = "serverId";
 
 EasEventAdapter::EasEventAdapter()
 {

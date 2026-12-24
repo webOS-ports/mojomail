@@ -18,8 +18,8 @@
 
 #include "data/EasContactAdapter.h"
 
-const char* const EasContactAdapter::EAS_CONTACT_KIND = "com.palm.contact:1";
-const char* const EasContactAdapter::SERVER_ID = "easServerId";
+const char* const EasContactAdapter::EAS_CONTACT_KIND = "com.palm.contact.eas:1";
+const char* const EasContactAdapter::SERVER_ID = "serverId";
 
 EasContactAdapter::EasContactAdapter()
 {

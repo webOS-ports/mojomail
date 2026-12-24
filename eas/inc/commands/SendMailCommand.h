@@ -47,7 +47,15 @@
 class SendMailCommand : public EasNetworkCommand
 {
 public:
+    // Send an email already persisted in db8 (outbox/draft): looked up by _id,
+    // and the local copy is deleted on success.
     SendMailCommand(EasClient& client, MojServiceMessage* msg, const MojObject& emailId);
+    // Send an inline email object supplied directly on the bus (the Email app's
+    // compose path hands the whole com.palm.email object, body as parts[].content).
+    // Nothing is read from or deleted in db8. The trailing bool disambiguates
+    // this from the emailId constructor.
+    SendMailCommand(EasClient& client, MojServiceMessage* msg, const MojObject& email,
+                    bool inlineEmail);
     virtual ~SendMailCommand();
 
     virtual void Run();
@@ -64,6 +72,10 @@ private:
     MojErr GetEmailResponse(MojObject& response, MojErr errCode);
     MojErr DeleteEmailResponse(MojObject& response, MojErr errCode);
 
+    // Build the MIME, pick the wire format, send, reply, and (for the db path)
+    // delete the local copy. Shared by the emailId and inline-email paths.
+    void SendBuiltEmail(const MojObject& email);
+
     // Build the RFC822 MIME message from a com.palm.email db object.
     bool BuildMime(const MojObject& email, std::string& mimeOut);
     std::vector<unsigned char> BuildComposeMailWbxml(const std::string& mime,
@@ -73,6 +85,8 @@ private:
     void ReplyFail(MailError::ErrorCode code, const std::string& text);
 
     MojObject                               m_emailId;
+    MojObject                               m_inlineEmail;
+    bool                                    m_haveInline;
     MojRefCountedPtr<MojServiceMessage>     m_msg;
     bool                                    m_replied;
 

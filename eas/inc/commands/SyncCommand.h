@@ -105,6 +105,17 @@ private:
     MojErr PutItemsResponse(MojObject& response, MojErr errCode);
     MojErr DeleteItemsResponse(MojObject& response, MojErr errCode);
 
+    // Tasks require a taskListId pointing at a com.palm.tasklist record. Before
+    // the first Task store, find the account's EAS task list (or create one) and
+    // cache its _id; GetTaskListResponse/CreateTaskListResponse re-enter
+    // SaveItemsToDatabase once it is known.
+    MojErr GetTaskListResponse(MojObject& response, MojErr errCode);
+    MojErr CreateTaskListResponse(MojObject& response, MojErr errCode);
+
+    // Persist this folder's advanced syncKey to db8 so a restart resumes
+    // incrementally instead of re-priming (which duplicates every item).
+    MojErr UpdateFolderSyncKeyResponse(MojObject& response, MojErr errCode);
+
     // Collection info
     MojObject           m_folderId;
     std::string         m_folderServerId;
@@ -133,8 +144,15 @@ private:
     std::vector<MojObject>  m_localChanges;
     std::vector<MojObject>  m_localDeletes;
 
+    // Task list resolution (Tasks class only)
+    MojObject           m_taskListId;        // undefined until resolved
+    bool                m_taskListResolved;
+
     MojDbClient::Signal::Slot<SyncCommand>  m_putItemsSlot;
     MojDbClient::Signal::Slot<SyncCommand>  m_deleteItemsSlot;
+    MojDbClient::Signal::Slot<SyncCommand>  m_getTaskListSlot;
+    MojDbClient::Signal::Slot<SyncCommand>  m_createTaskListSlot;
+    MojDbClient::Signal::Slot<SyncCommand>  m_updateFolderSyncKeySlot;
 };
 
 #endif /* SYNCCOMMAND_H_ */

@@ -322,6 +322,19 @@ void PutIfSet(MojObject& obj, const MojChar* key, const std::string& value)
     }
 }
 
+// Push a {value, type} entry (webOS contact shape) when the value is non-empty.
+// Mirrors the original EasGalContactAdapter::PushObject.
+void PushTyped(MojObject& arr, const std::string& value, const MojChar* type)
+{
+    if (value.empty()) {
+        return;
+    }
+    MojObject item;
+    item.putString(_T("value"), value.c_str());
+    item.putString(_T("type"), type);
+    arr.push(item);
+}
+
 } // namespace
 
 void GalSearchCommand::SendResults()
@@ -336,17 +349,37 @@ void GalSearchCommand::SendResults()
     for (size_t i = 0; i < m_results.size(); ++i) {
         const GalContact& c = m_results[i];
         MojObject entry;
+
+        // webOS contact shape, matching the original EasGalContactAdapter so the
+        // enyo addressing framework (AddressingList/GalService) accepts the rows:
+        // it filters results by addressType, checking inPerson["emails"].length,
+        // and reads name/company/title from these keys.
         PutIfSet(entry, "displayName",  c.displayName);
+        PutIfSet(entry, "givenName",    c.firstName);
+        PutIfSet(entry, "familyName",   c.lastName);
+        PutIfSet(entry, "companyName",  c.company);
+        PutIfSet(entry, "jobTitle",     c.title);
+
+        MojObject emails(MojObject::TypeArray);
+        PushTyped(emails, c.emailAddress, _T("work"));
+        if (emails.size() > 0) {
+            entry.put(_T("emails"), emails);
+        }
+
+        MojObject phones(MojObject::TypeArray);
+        PushTyped(phones, c.homePhone,   _T("home"));
+        PushTyped(phones, c.mobilePhone, _T("mobile"));
+        PushTyped(phones, c.phone,       _T("work"));
+        if (phones.size() > 0) {
+            entry.put(_T("phoneNumbers"), phones);
+        }
+
+        // Keep the flat fields too (harmless, and handy for non-UI consumers that
+        // query searchGal directly).
         PutIfSet(entry, "emailAddress", c.emailAddress);
-        PutIfSet(entry, "firstName",    c.firstName);
-        PutIfSet(entry, "lastName",     c.lastName);
-        PutIfSet(entry, "company",      c.company);
-        PutIfSet(entry, "title",        c.title);
         PutIfSet(entry, "office",       c.office);
         PutIfSet(entry, "alias",        c.alias);
-        PutIfSet(entry, "phone",        c.phone);
-        PutIfSet(entry, "homePhone",    c.homePhone);
-        PutIfSet(entry, "mobilePhone",  c.mobilePhone);
+
         results.push(entry);
     }
 
