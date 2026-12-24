@@ -24,7 +24,112 @@
 #include "data/EasEmailAdapter.h"
 #include "data/DatabaseInterface.h"
 
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <sys/stat.h>
+#include <sys/types.h>
+
 MojLogger SyncCommand::s_log("com.palm.eas.command.sync");
+
+namespace {
+
+// Root for on-disk EAS message bodies. Everything on LuneOS runs as root, so a
+// plain file here is readable by the Email app's webview, which renders the body
+// from parts[].path -- not from inline content.
+const char* const kBodyRoot = "/var/lib/mojomail-eas/bodies";
+
+void MakeDirs(const std::string& path)
+{
+    std::string partial;
+    for (size_t i = 0; i < path.length(); ++i) {
+        partial += path[i];
+        if (path[i] == '/' && partial.length() > 1) {
+            mkdir(partial.c_str(), 0755);  // ignore EEXIST
+        }
+    }
+    mkdir(path.c_str(), 0755);
+}
+
+std::string SanitizeFileName(const std::string& in)
+{
+    std::string out;
+    out.reserve(in.length());
+    for (size_t i = 0; i < in.length(); ++i) {
+        char c = in[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+            out += c;
+        } else {
+            out += '_';
+        }
+    }
+    if (out.empty()) {
+        out = "body";
+    }
+    return out;
+}
+
+// Turn ParseFromEas's transient body fields into an on-disk "body" part the Email
+// app can render (parts[].path + mimeType, type "body"). No-op when there is no
+// body. Always removes the transients so they are never persisted, and keeping
+// the (potentially large/invalid-JSON) body out of the db8 object avoids the
+// "invalid json" put failures seen when it was stored inline.
+void WriteBodyPartToFile(MojObject& dbObj, const MojObject& accountId,
+                         const MojObject& folderId)
+{
+    bool found = false;
+
+    MojString bodyData;
+    if (dbObj.get(EasEmailAdapter::TRANSIENT_BODY_DATA, bodyData, found) != MojErrNone || !found) {
+        return;
+    }
+
+    MojString bodyMime;
+    dbObj.get(EasEmailAdapter::TRANSIENT_BODY_MIME, bodyMime, found);
+    std::string mime = (found && bodyMime.length())
+                       ? std::string(bodyMime.data(), bodyMime.length())
+                       : std::string("text/plain");
+
+    MojString serverId;
+    dbObj.get(EasEmailAdapter::SERVER_ID, serverId, found);
+
+    MojString accIdStr, folderIdStr;
+    accountId.stringValue(accIdStr);
+    folderId.stringValue(folderIdStr);
+
+    std::string dir = std::string(kBodyRoot) + "/" +
+                      SanitizeFileName(std::string(accIdStr.data(), accIdStr.length()));
+    MakeDirs(dir);
+
+    std::string base = SanitizeFileName(std::string(folderIdStr.data(), folderIdStr.length())) +
+                       "_" + SanitizeFileName(std::string(serverId.data(), serverId.length()));
+    const char* ext = (mime == "text/html") ? "html" : "txt";
+    std::string path = dir + "/" + base + "." + ext;
+
+    FILE* f = fopen(path.c_str(), "wb");
+    if (f) {
+        if (bodyData.length() > 0) {
+            fwrite(bodyData.data(), 1, bodyData.length(), f);
+        }
+        fclose(f);
+
+        MojObject part;
+        part.putString("type", "body");
+        part.putString("mimeType", mime.c_str());
+        part.putString("path", path.c_str());
+
+        MojObject parts;
+        parts.push(part);
+        dbObj.put("parts", parts);
+    }
+
+    // Never persist the raw body in the db8 object.
+    dbObj.del(EasEmailAdapter::TRANSIENT_BODY_DATA, found);
+    dbObj.del(EasEmailAdapter::TRANSIENT_BODY_MIME, found);
+}
+
+} // namespace
 
 /**
  * Response handler for parsing Sync WBXML response
@@ -205,6 +310,9 @@ private:
         EasEmailAdapter::ParseFromEas(rawItem, dbObj);
         dbObj.put("folderId", m_cmd.m_folderId);
         dbObj.put("accountId", m_cmd.GetClient().GetAccountId());
+        // Write the body to a file and turn it into a "body" part (and drop the
+        // transient inline body); the Email app renders from the file path.
+        WriteBodyPartToFile(dbObj, m_cmd.GetClient().GetAccountId(), m_cmd.m_folderId);
         return dbObj;
     }
 
