@@ -45,6 +45,17 @@ MojErr DatabaseInterface::SaveAccount(Signal::SlotRef slot, const MojObject& acc
     return m_dbClient.put(slot, &accountObj, &accountObj + 1);
 }
 
+MojErr DatabaseInterface::GetFolders(Signal::SlotRef slot, const MojObject& accountId)
+{
+    MojDbQuery query;
+    MojErr err = query.from("com.palm.folder.eas:1");
+    MojErrCheck(err);
+    err = query.where("accountId", MojDbQuery::OpEq, accountId);
+    MojErrCheck(err);
+
+    return m_dbClient.find(slot, query);
+}
+
 MojErr DatabaseInterface::DeleteByAccountId(Signal::SlotRef slot, const MojChar* kindId,
                                             const MojObject& accountId)
 {

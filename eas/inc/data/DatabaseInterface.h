@@ -65,6 +65,10 @@ public:
 
     // Folders (kind com.palm.folder.eas:1)
     virtual MojErr SaveFolders(Signal::SlotRef slot, const std::vector<MojObject>& folders);
+    // Load every folder belonging to accountId — used to repopulate a cold client's
+    // in-memory folder working set after a restart (the folders are already in db;
+    // an incremental FolderSync would return only changes, not the full list).
+    virtual MojErr GetFolders(Signal::SlotRef slot, const MojObject& accountId);
     virtual MojErr DeleteFolderByServerId(Signal::SlotRef slot, const MojObject& accountId,
                                           const std::string& serverId);
 

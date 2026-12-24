@@ -121,6 +121,10 @@ public:
     // Accounts service's own del is permission-denied and the purge must run here.
     void PurgeAccountData();
 
+    // Repopulate the in-memory folder working set from db8 (cold client after a
+    // restart), then sync. See m_syncAfterFolderSync / the cold-client path.
+    void LoadFoldersFromDatabase();
+
     // Protocol info
     std::string GetProtocolVersion() const { return m_protocolVersion; }
     void SetProtocolVersion(const std::string& version) { m_protocolVersion = version; }
@@ -177,6 +181,9 @@ protected:
     // Shared response handler for the three PurgeAccountData() deletes (logs the
     // deleted count / any error; the teardown is otherwise fire-and-forget).
     MojErr PurgeResponse(MojObject& response, MojErr errCode);
+
+    // Response for LoadFoldersFromDatabase(): rebuild m_folders, then sync.
+    MojErr LoadFoldersResponse(MojObject& response, MojErr errCode);
 
     static MojLogger s_log;
 
@@ -246,6 +253,8 @@ protected:
     MojDbClient::Signal::Slot<EasClient>    m_delEmailsSlot;
     MojDbClient::Signal::Slot<EasClient>    m_delFoldersSlot;
     MojDbClient::Signal::Slot<EasClient>    m_delAccountSlot;
+
+    MojDbClient::Signal::Slot<EasClient>    m_loadFoldersSlot;
 };
 
 #endif /* EASCLIENT_H_ */

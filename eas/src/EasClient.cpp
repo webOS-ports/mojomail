@@ -76,6 +76,7 @@ EasClient::EasClient(MojLunaService* service,
     , m_delEmailsSlot(this, &EasClient::PurgeResponse)
     , m_delFoldersSlot(this, &EasClient::PurgeResponse)
     , m_delAccountSlot(this, &EasClient::PurgeResponse)
+    , m_loadFoldersSlot(this, &EasClient::LoadFoldersResponse)
 {
     // Convert account ID to string for logging
     MojString idStr;
@@ -390,6 +391,55 @@ MojErr EasClient::PurgeResponse(MojObject& response, MojErr errCode)
     return MojErrNone;
 }
 
+void EasClient::LoadFoldersFromDatabase()
+{
+    MojLogTrace(m_log);
+
+    if (!m_dbInterface) {
+        return;
+    }
+
+    MojLogInfo(m_log, "Loading folders from db for account %s", m_accountIdString.c_str());
+    MojErr err = m_dbInterface->GetFolders(m_loadFoldersSlot, m_accountId);
+    if (err != MojErrNone) {
+        MojLogError(m_log, "LoadFoldersFromDatabase failed to issue request: %d", (int)err);
+        // Fall back to a sync anyway; QueueSyncCommands() will no-op on an empty
+        // folder set rather than wedging the client.
+        if (m_state == State_Idle) {
+            SyncAccount();
+        }
+    }
+}
+
+MojErr EasClient::LoadFoldersResponse(MojObject& response, MojErr errCode)
+{
+    MojLogTrace(m_log);
+
+    if (errCode != MojErrNone) {
+        MojLogError(m_log, "GetFolders failed: %d", (int)errCode);
+    } else {
+        MojObject results;
+        if (response.get("results", results)) {
+            for (MojObject::ConstArrayIterator it = results.arrayBegin();
+                 it != results.arrayEnd(); ++it) {
+                EasFolder folder;
+                if (folder.FromDatabase(*it) == MojErrNone && !folder.GetServerId().empty()) {
+                    m_folders.push_back(folder);
+                }
+            }
+        }
+        MojLogInfo(m_log, "Loaded %zu folders from db for account %s",
+                   m_folders.size(), m_accountIdString.c_str());
+    }
+
+    // Folder working set is now populated — pull mail (and, in push mode, start
+    // DirectPush via CommandComplete once the sync queue drains).
+    if (m_state == State_Idle) {
+        SyncAccount();
+    }
+    return MojErrNone;
+}
+
 void EasClient::GetAccountFromDatabase()
 {
     MojLogTrace(m_log);
@@ -455,11 +505,10 @@ MojErr EasClient::GetAccountResponse(MojObject& response, MojErr errCode)
                 // Cold client (fresh process after a restart): the account is
                 // provisioned in db but our in-memory folder working set is empty,
                 // so a straight sync/ping would have nothing to act on ("no folders
-                // to monitor"). Run an incremental FolderSync (cheap — uses the
-                // stored folderSyncKey) to repopulate m_folders, then sync + push.
-                m_syncAfterFolderSync = true;
-                SetState(State_NeedsFolderSync);
-                CheckQueue();
+                // to monitor"). Reload the folders from db8 — an incremental
+                // FolderSync would return only changes (not the full list) and a
+                // full one would duplicate rows — then sync + push.
+                LoadFoldersFromDatabase();
             } else if (m_state == State_Idle) {
                 // Warm client: folders already in memory (same process just got a
                 // token refresh) — kick a sync so mail comes down and, in push mode,
