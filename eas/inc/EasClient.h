@@ -116,6 +116,11 @@ public:
     void StartPing();
     void StopPing();
 
+    // Account teardown (accountDeleted): delete this account's db8 data — mail,
+    // folders and the account record. mojomail-eas owns those kinds, so the
+    // Accounts service's own del is permission-denied and the purge must run here.
+    void PurgeAccountData();
+
     // Protocol info
     std::string GetProtocolVersion() const { return m_protocolVersion; }
     void SetProtocolVersion(const std::string& version) { m_protocolVersion = version; }
@@ -168,6 +173,10 @@ protected:
 
     // com.palm.service.accounts/readCredentials response (for SeedAccountWithCredentials)
     MojErr ReadCredentialsResponse(MojObject& response, MojErr errCode);
+
+    // Shared response handler for the three PurgeAccountData() deletes (logs the
+    // deleted count / any error; the teardown is otherwise fire-and-forget).
+    MojErr PurgeResponse(MojObject& response, MojErr errCode);
 
     static MojLogger s_log;
 
@@ -224,6 +233,11 @@ protected:
     MojDbClient::Signal::Slot<EasClient>    m_saveAccountSlot;
     MojDbClient::Signal::Slot<EasClient>    m_saveAccountSlot2;
     MojServiceRequest::ReplySignal::Slot<EasClient>  m_readCredsSlot;
+
+    // One slot per kind purged by PurgeAccountData() (mail, folders, account).
+    MojDbClient::Signal::Slot<EasClient>    m_delEmailsSlot;
+    MojDbClient::Signal::Slot<EasClient>    m_delFoldersSlot;
+    MojDbClient::Signal::Slot<EasClient>    m_delAccountSlot;
 };
 
 #endif /* EASCLIENT_H_ */

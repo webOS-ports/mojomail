@@ -485,10 +485,15 @@ MojErr EasBusDispatcher::AccountDeleted(MojServiceMessage* msg, MojObject& paylo
         return MojErrNone;
     }
 
-    // Remove client for this account
-    RemoveClient(accountId);
-
-    // TODO: Clean up database entries for this account
+    // Stop any push and delete this account's db8 data (mail, folders, account
+    // record). mojomail-eas owns those kinds, so this teardown must happen here —
+    // the Accounts service's own del is permission-denied. The client is left in
+    // m_clients until the async deletes finish (its slots own the requests); it
+    // holds no live data afterwards and is reaped on the next service restart, so
+    // it is not removed synchronously here (that would free the slots mid-delete).
+    MojRefCountedPtr<EasClient> client = GetOrCreateClient(accountId);
+    client->StopPing();
+    client->PurgeAccountData();
 
     MojObject reply;
     reply.putBool("returnValue", true);

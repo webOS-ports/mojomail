@@ -45,6 +45,18 @@ MojErr DatabaseInterface::SaveAccount(Signal::SlotRef slot, const MojObject& acc
     return m_dbClient.put(slot, &accountObj, &accountObj + 1);
 }
 
+MojErr DatabaseInterface::DeleteByAccountId(Signal::SlotRef slot, const MojChar* kindId,
+                                            const MojObject& accountId)
+{
+    MojDbQuery query;
+    MojErr err = query.from(kindId);
+    MojErrCheck(err);
+    err = query.where("accountId", MojDbQuery::OpEq, accountId);
+    MojErrCheck(err);
+
+    return m_dbClient.del(slot, query);
+}
+
 MojErr DatabaseInterface::SaveFolders(Signal::SlotRef slot, const std::vector<MojObject>& folders)
 {
     if (folders.empty()) {

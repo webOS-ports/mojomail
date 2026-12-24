@@ -57,6 +57,12 @@ public:
     virtual MojErr GetAccount(Signal::SlotRef slot, const MojObject& accountId);
     virtual MojErr SaveAccount(Signal::SlotRef slot, const MojObject& accountObj);
 
+    // Account teardown: delete every record of kindId belonging to accountId. Used
+    // by accountDeleted to purge the account's mail/folders/account record —
+    // mojomail-eas owns these kinds, so the Accounts service cannot delete them.
+    virtual MojErr DeleteByAccountId(Signal::SlotRef slot, const MojChar* kindId,
+                                     const MojObject& accountId);
+
     // Folders (kind com.palm.folder.eas:1)
     virtual MojErr SaveFolders(Signal::SlotRef slot, const std::vector<MojObject>& folders);
     virtual MojErr DeleteFolderByServerId(Signal::SlotRef slot, const MojObject& accountId,

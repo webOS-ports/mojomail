@@ -72,6 +72,9 @@ EasClient::EasClient(MojLunaService* service,
     , m_saveAccountSlot(this, &EasClient::SaveAccountResponse)
     , m_saveAccountSlot2(this, &EasClient::SaveAccountResponse)
     , m_readCredsSlot(this, &EasClient::ReadCredentialsResponse)
+    , m_delEmailsSlot(this, &EasClient::PurgeResponse)
+    , m_delFoldersSlot(this, &EasClient::PurgeResponse)
+    , m_delAccountSlot(this, &EasClient::PurgeResponse)
 {
     // Convert account ID to string for logging
     MojString idStr;
@@ -335,6 +338,41 @@ void EasClient::StopPing()
     if (m_state == State_Pinging) {
         SetState(State_Idle);
     }
+}
+
+void EasClient::PurgeAccountData()
+{
+    MojLogTrace(m_log);
+
+    if (!m_dbInterface) {
+        return;
+    }
+
+    MojLogInfo(m_log, "Purging db8 data for account %s", m_accountIdString.c_str());
+
+    // Fire-and-forget deletes, child kinds first. mojomail-eas owns these kinds so
+    // the deletes succeed here where the Accounts service's own del is refused.
+    // The client is deliberately left alive by the caller until these complete
+    // (the slots own the in-flight requests).
+    (void)m_dbInterface->DeleteByAccountId(m_delEmailsSlot,  _T("com.palm.email.eas:1"),  m_accountId);
+    (void)m_dbInterface->DeleteByAccountId(m_delFoldersSlot, _T("com.palm.folder.eas:1"), m_accountId);
+    (void)m_dbInterface->DeleteByAccountId(m_delAccountSlot, _T("com.palm.eas.account:1"), m_accountId);
+}
+
+MojErr EasClient::PurgeResponse(MojObject& response, MojErr errCode)
+{
+    MojLogTrace(m_log);
+
+    if (errCode != MojErrNone) {
+        MojLogWarning(m_log, "Account purge delete failed: %d", (int)errCode);
+    } else {
+        MojObject count;
+        if (response.get("count", count)) {
+            MojLogInfo(m_log, "Account purge: deleted %d record(s) for %s",
+                       (int)count.intValue(), m_accountIdString.c_str());
+        }
+    }
+    return MojErrNone;
 }
 
 void EasClient::GetAccountFromDatabase()
