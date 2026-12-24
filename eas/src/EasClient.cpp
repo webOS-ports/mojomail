@@ -301,6 +301,55 @@ void EasClient::SyncFolder(const MojObject& folderId)
     MojLogWarning(m_log, "SyncFolder: folder %s not found", folderIdStr.data());
 }
 
+bool EasClient::GetFolderServerId(const MojObject& folderId, std::string& serverIdOut) const
+{
+    MojString folderIdStr;
+    folderId.stringValue(folderIdStr);
+    std::string folderIdString = folderIdStr.data();
+
+    for (size_t i = 0; i < m_folders.size(); ++i) {
+        if (m_folders[i].GetId() == folderId ||
+            m_folders[i].GetServerId() == folderIdString) {
+            serverIdOut = m_folders[i].GetServerId();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool EasClient::GetFolderIdByServerId(const std::string& serverId, MojObject& folderIdOut) const
+{
+    for (size_t i = 0; i < m_folders.size(); ++i) {
+        if (m_folders[i].GetServerId() == serverId) {
+            folderIdOut = m_folders[i].GetId();
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string EasClient::GetFolderSyncKeyByServerId(const std::string& serverId) const
+{
+    for (size_t i = 0; i < m_folders.size(); ++i) {
+        if (m_folders[i].GetServerId() == serverId) {
+            return m_folders[i].GetSyncKey();
+        }
+    }
+    return std::string();
+}
+
+void EasClient::UpdateFolderSyncKey(const std::string& serverId, const std::string& newSyncKey)
+{
+    for (size_t i = 0; i < m_folders.size(); ++i) {
+        if (m_folders[i].GetServerId() == serverId) {
+            m_folders[i].SetSyncKey(newSyncKey);
+            MojLogInfo(m_log, "Updated in-memory sync key for folder %s -> %s",
+                       serverId.c_str(), newSyncKey.c_str());
+            return;
+        }
+    }
+}
+
 void EasClient::StartPing()
 {
     MojLogTrace(m_log);
@@ -777,13 +826,16 @@ void EasClient::QueueSyncCommands()
     for (size_t i = 0; i < m_folders.size(); ++i) {
         const EasFolder& folder = m_folders[i];
 
-        // Only Email collections are wired end-to-end (EasEmailAdapter + the
-        // com.palm.email.eas kind). Calendar/Contacts/Tasks/Notes — and folders
-        // whose type doesn't map to a class — have no adapter yet, so syncing
-        // them fails at the protocol level or stores a raw, kind-less item the
-        // db rejects with -3969 ("invalid json"), which also fails the whole
-        // batch. Skip them until those collections are implemented.
-        if (folder.GetCollectionClass() != "Email") continue;
+        // Email/Calendar/Contacts/Tasks are wired end-to-end (EasEmailAdapter,
+        // EasEventAdapter, EasContactAdapter, EasTaskAdapter + their db8 kinds).
+        // Notes have no adapter, and folders whose type doesn't map to a class
+        // ("") would store a raw, kind-less item the db rejects with -3969
+        // ("invalid json") and fail the whole batch, so those are still skipped.
+        const std::string collectionClass = folder.GetCollectionClass();
+        if (collectionClass != "Email" && collectionClass != "Calendar" &&
+            collectionClass != "Contacts" && collectionClass != "Tasks") {
+            continue;
+        }
 
         MojRefCountedPtr<SyncCommand> cmd(new SyncCommand(*this, folder.GetId()));
         cmd->SetFolderServerId(folder.GetServerId());
@@ -800,11 +852,16 @@ void EasClient::QueuePingCommand()
     MojRefCountedPtr<PingCommand> cmd(new PingCommand(*this));
     cmd->SetHeartbeatInterval(m_pingHeartbeat);
     for (size_t i = 0; i < m_folders.size(); ++i) {
-        // Monitor only Email folders — the others aren't synced (see
-        // QueueSyncCommands), and a non-Email class in the Ping request trips a
-        // "Ping syntax/param error" from the server.
-        if (m_folders[i].GetCollectionClass() != "Email") continue;
-        cmd->AddFolder(m_folders[i].GetServerId(), m_folders[i].GetCollectionClass());
+        // Monitor the same collection classes we sync (see QueueSyncCommands).
+        // Notes and unmapped folder types ("") aren't synced, and a class the
+        // server doesn't expect in a Ping request trips a "Ping syntax/param
+        // error", so those are excluded here too.
+        const std::string collectionClass = m_folders[i].GetCollectionClass();
+        if (collectionClass != "Email" && collectionClass != "Calendar" &&
+            collectionClass != "Contacts" && collectionClass != "Tasks") {
+            continue;
+        }
+        cmd->AddFolder(m_folders[i].GetServerId(), collectionClass);
     }
     QueueCommand(cmd);
 }

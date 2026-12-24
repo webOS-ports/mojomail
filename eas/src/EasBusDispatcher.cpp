@@ -19,9 +19,19 @@
 #include "EasBusDispatcher.h"
 #include "EasClient.h"
 #include "EasOAuth.h"
+#include "commands/GalSearchCommand.h"
+#include "commands/FetchCommand.h"
 #include "data/EasAccount.h"
+#include "commands/SendMailCommand.h"
+#include "commands/DeleteEmailCommand.h"
+#include "commands/MoveEmailCommand.h"
+#include "commands/MeetingResponseCommand.h"
 #include "CommonErrors.h"
+#include "core/MojServiceRequest.h"
+#include <vector>
 #include <curl/curl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <strings.h>
 #include <cstdio>
 #include <cstdarg>
@@ -52,6 +62,23 @@ bool GetStr(const MojObject& obj, const MojChar* key, std::string& out)
         return true;
     }
     return false;
+}
+
+// Collect message ids from a payload into a vector<MojObject>. Accepts an array
+// under arrayKey (e.g. "emailIds") and/or a single value under singleKey ("emailId").
+void CollectIds(const MojObject& payload, const MojChar* arrayKey, const MojChar* singleKey,
+                std::vector<MojObject>& out)
+{
+    MojObject arr;
+    if (payload.get(arrayKey, arr) && arr.type() == MojObject::TypeArray) {
+        for (MojObject::ConstArrayIterator it = arr.arrayBegin(); it != arr.arrayEnd(); ++it) {
+            out.push_back(*it);
+        }
+    }
+    MojObject single;
+    if (payload.get(singleKey, single) && !single.undefined()) {
+        out.push_back(single);
+    }
 }
 
 // Capture the X-MS-Location header (O365 regional-routing redirect on a 451).
@@ -852,6 +879,339 @@ MojErr EasBusDispatcher::ExchangeCode(MojServiceMessage* msg, MojObject& payload
     return MojErrNone;
 }
 
+namespace {
+
+// On-disk root for EAS bodies/attachments — mirrors SyncCommand's kBodyRoot.
+// Everything on LuneOS runs as root, so a plain file here is readable by the
+// Email app's webview.
+const char* const kAttBodyRoot = "/var/lib/mojomail-eas/bodies";
+
+void AttMakeDirs(const std::string& path)
+{
+    std::string partial;
+    for (size_t i = 0; i < path.length(); ++i) {
+        partial += path[i];
+        if (path[i] == '/' && partial.length() > 1) {
+            mkdir(partial.c_str(), 0755);  // ignore EEXIST
+        }
+    }
+    mkdir(path.c_str(), 0755);
+}
+
+std::string AttSanitize(const std::string& in)
+{
+    std::string out;
+    out.reserve(in.length());
+    for (size_t i = 0; i < in.length(); ++i) {
+        char c = in[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+            out += c;
+        } else {
+            out += '_';
+        }
+    }
+    if (out.empty()) {
+        out = "att";
+    }
+    return out;
+}
+
+// Pick a file extension from a MIME type. Strips any ";charset=..." parameter and
+// maps a few common types; otherwise uses the sanitized subtype, falling back to
+// "bin".
+std::string AttExtFromMime(const std::string& mimeIn)
+{
+    std::string mime = mimeIn;
+    size_t semi = mime.find(';');
+    if (semi != std::string::npos) {
+        mime = mime.substr(0, semi);
+    }
+    // trim
+    size_t a = mime.find_first_not_of(" \t");
+    size_t b = mime.find_last_not_of(" \t");
+    if (a == std::string::npos) {
+        return "bin";
+    }
+    mime = mime.substr(a, b - a + 1);
+
+    if (mime == "image/jpeg" || mime == "image/jpg") return "jpg";
+    if (mime == "image/png")  return "png";
+    if (mime == "image/gif")  return "gif";
+    if (mime == "image/bmp")  return "bmp";
+    if (mime == "application/pdf") return "pdf";
+    if (mime == "text/plain") return "txt";
+    if (mime == "text/html")  return "html";
+
+    size_t slash = mime.find('/');
+    if (slash != std::string::npos && slash + 1 < mime.length()) {
+        return AttSanitize(mime.substr(slash + 1));
+    }
+    return "bin";
+}
+
+// Drives the asynchronous downloadAttachment flow for one request:
+//   db get email -> find part by _id -> ItemOperations Fetch (synchronous) ->
+//   write bytes to disk -> db merge (persist part.path) -> reply with the path.
+// Refcounted (MojSignalHandler) and keeps itself alive via m_self across the
+// async db round trips; m_self is cleared once the final reply has been sent.
+class AttachmentDownloadOp : public MojSignalHandler
+{
+public:
+    AttachmentDownloadOp(MojLunaService& service,
+                         const MojRefCountedPtr<EasClient>& client,
+                         MojServiceMessage* msg,
+                         const MojObject& accountId,
+                         const MojObject& emailId,
+                         const std::string& partId,
+                         bool subscribe,
+                         MojLogger& log)
+        : m_service(service)
+        , m_client(client)
+        , m_msg(msg)
+        , m_accountId(accountId)
+        , m_emailId(emailId)
+        , m_partId(partId)
+        , m_subscribe(subscribe)
+        , m_log(log)
+        , m_getSlot(this, &AttachmentDownloadOp::GetEmailResponse)
+        , m_mergeSlot(this, &AttachmentDownloadOp::MergeResponse)
+        , m_bytes(0)
+    {
+    }
+
+    MojErr Start()
+    {
+        m_self.reset(this);  // stay alive across the async steps
+
+        MojObject ids;
+        ids.push(m_emailId);
+        MojObject payload;
+        payload.put("ids", ids);
+
+        MojRefCountedPtr<MojServiceRequest> req;
+        MojErr err = m_service.createRequest(req);
+        if (err != MojErrNone) {
+            ReplyError(err, "Failed to create db request");
+            return MojErrNone;
+        }
+        err = req->send(m_getSlot, "com.palm.db", "get", payload, 1);
+        if (err != MojErrNone) {
+            ReplyError(err, "Failed to issue db get");
+        }
+        return MojErrNone;
+    }
+
+private:
+    MojErr GetEmailResponse(MojObject& response, MojErr errCode)
+    {
+        if (errCode != MojErrNone) {
+            ReplyError(errCode, "Failed to load email");
+            return MojErrNone;
+        }
+
+        MojObject results;
+        MojObject email;
+        if (!response.get("results", results) || !results.at(0, email)) {
+            ReplyError(MojErrInternal, "Email not found");
+            return MojErrNone;
+        }
+        m_email = email;
+
+        // Find the part whose _id matches the requested partId; read its EAS
+        // FileReference (stored in "section" by SyncCommand) and mimeType.
+        MojObject parts;
+        bool haveParts = email.get("parts", parts);  // 2-arg bool get
+        std::string fileRef;
+        bool matched = false;
+        if (haveParts) {
+            for (MojObject::ConstArrayIterator it = parts.arrayBegin();
+                 it != parts.arrayEnd(); ++it) {
+                std::string id = GetStr(*it, "_id");
+                if (id == m_partId) {
+                    fileRef = GetStr(*it, "section");
+                    m_mimeType = GetStr(*it, "mimeType");
+                    matched = true;
+                    break;
+                }
+            }
+        }
+
+        if (!matched) {
+            ReplyError(MojErrInternal, "Part not found in email");
+            return MojErrNone;
+        }
+        if (fileRef.empty()) {
+            ReplyError(MojErrInternal, "Part has no FileReference to download");
+            return MojErrNone;
+        }
+
+        if (!m_client.get() || !m_client->GetAccount()) {
+            // The client must be warm (account + protocol state loaded from an
+            // earlier sync this session) to build an authenticated request.
+            ReplyError(MojErrInternal, "Account not ready; sync the account first");
+            return MojErrNone;
+        }
+
+        // ItemOperations Fetch is synchronous (curl blocks); results are ready
+        // when Run() returns.
+        MojRefCountedPtr<FetchCommand> fetch(new FetchCommand(*m_client, fileRef));
+        fetch->Run();
+
+        if (!fetch->Succeeded()) {
+            ReplyError(MojErrInternal,
+                       fetch->GetErrorText().empty() ? std::string("Attachment fetch failed")
+                                                     : fetch->GetErrorText());
+            return MojErrNone;
+        }
+
+        const std::vector<unsigned char>& data = fetch->GetData();
+        m_bytes = data.size();
+        if (!fetch->GetContentType().empty()) {
+            m_mimeType = fetch->GetContentType();
+        }
+
+        // Write bytes to /var/lib/mojomail-eas/bodies/<accountId>/att_<id>_<part>.<ext>
+        MojString accIdStr;
+        m_accountId.stringValue(accIdStr);
+        std::string serverId = GetStr(m_email, "serverId");
+        if (serverId.empty()) {
+            MojString emailIdStr;
+            m_emailId.stringValue(emailIdStr);
+            serverId = std::string(emailIdStr.data(), emailIdStr.length());
+        }
+
+        std::string dir = std::string(kAttBodyRoot) + "/" +
+                          AttSanitize(std::string(accIdStr.data(), accIdStr.length()));
+        AttMakeDirs(dir);
+
+        std::string ext = AttExtFromMime(m_mimeType);
+        m_path = dir + "/att_" + AttSanitize(serverId) + "_" +
+                 AttSanitize(m_partId) + "." + ext;
+
+        FILE* f = fopen(m_path.c_str(), "wb");
+        if (!f) {
+            ReplyError(MojErrInternal, "Failed to open attachment file for writing");
+            return MojErrNone;
+        }
+        if (!data.empty()) {
+            fwrite(&data[0], 1, data.size(), f);
+        }
+        fclose(f);
+
+        // Interim progress (only for a subscribed caller).
+        if (m_subscribe) {
+            MojObject progress;
+            progress.putBool("returnValue", true);
+            progress.putInt("bytesDownloaded", static_cast<MojInt64>(m_bytes));
+            progress.putInt("totalBytes", static_cast<MojInt64>(m_bytes));
+            m_msg->reply(progress);
+        }
+
+        // Persist the downloaded path onto the matching part, then reply.
+        MojObject newParts;
+        for (MojObject::ConstArrayIterator it = parts.arrayBegin();
+             it != parts.arrayEnd(); ++it) {
+            MojObject part = *it;
+            if (GetStr(part, "_id") == m_partId) {
+                part.putString("path", m_path.c_str());
+            }
+            newParts.push(part);
+        }
+
+        MojObject merged;
+        merged.put("_id", m_emailId);
+        merged.put("parts", newParts);
+
+        MojObject objects;
+        objects.push(merged);
+        MojObject mergePayload;
+        mergePayload.put("objects", objects);
+
+        MojRefCountedPtr<MojServiceRequest> req;
+        MojErr err = m_service.createRequest(req);
+        if (err == MojErrNone) {
+            err = req->send(m_mergeSlot, "com.palm.db", "merge", mergePayload, 1);
+        }
+        if (err != MojErrNone) {
+            // The file is written; the path just didn't get persisted. Still hand
+            // the caller the path so the current view works.
+            MojLogWarning(m_log, "DownloadAttachment: db merge could not be issued (%d)", (int)err);
+            ReplyFinal();
+        }
+        return MojErrNone;
+    }
+
+    MojErr MergeResponse(MojObject& response, MojErr errCode)
+    {
+        (void)response;
+        if (errCode != MojErrNone) {
+            MojLogWarning(m_log, "DownloadAttachment: db merge failed (%d)", (int)errCode);
+        }
+        ReplyFinal();
+        return MojErrNone;
+    }
+
+    void ReplyFinal()
+    {
+        MojObject reply;
+        reply.putBool("returnValue", true);
+        reply.putInt("bytesDownloaded", static_cast<MojInt64>(m_bytes));
+        reply.putInt("totalBytes", static_cast<MojInt64>(m_bytes));
+        reply.putString("path", m_path.c_str());
+        m_msg->reply(reply);
+        Done();
+    }
+
+    void ReplyError(MojErr err, const std::string& text)
+    {
+        MojLogError(m_log, "DownloadAttachment error: %s (%d)", text.c_str(), (int)err);
+        MojObject reply;
+        reply.putBool("returnValue", false);
+        reply.putInt("errorCode", (int)err);
+        reply.putString("errorText", text.c_str());
+        m_msg->reply(reply);
+        Done();
+    }
+
+    void Done()
+    {
+        // Clear the self-reference last; may delete `this`, so touch nothing after.
+        m_self.reset();
+    }
+
+    static std::string GetStr(const MojObject& obj, const char* key)
+    {
+        MojString s;
+        bool found = false;
+        if (obj.get(key, s, found) == MojErrNone && found) {
+            return std::string(s.data(), s.length());
+        }
+        return std::string();
+    }
+
+    MojLunaService&                 m_service;
+    MojRefCountedPtr<EasClient>     m_client;
+    MojRefCountedPtr<MojServiceMessage> m_msg;
+    MojObject                       m_accountId;
+    MojObject                       m_emailId;
+    std::string                     m_partId;
+    bool                            m_subscribe;
+    MojLogger&                      m_log;
+
+    MojObject                       m_email;
+    std::string                     m_mimeType;
+    std::string                     m_path;
+    size_t                          m_bytes;
+
+    MojRefCountedPtr<AttachmentDownloadOp> m_self;
+
+    MojServiceRequest::ReplySignal::Slot<AttachmentDownloadOp> m_getSlot;
+    MojServiceRequest::ReplySignal::Slot<AttachmentDownloadOp> m_mergeSlot;
+};
+
+} // namespace
+
 MojErr EasBusDispatcher::DownloadAttachment(MojServiceMessage* msg, MojObject& payload)
 {
     MojLogTrace(m_log);
@@ -863,68 +1223,172 @@ MojErr EasBusDispatcher::DownloadAttachment(MojServiceMessage* msg, MojObject& p
         return MojErrNone;
     }
 
-    // TODO: Queue download attachment command
+    MojObject emailId;
+    if (!payload.get("emailId", emailId)) {
+        msg->replyError(MojErrInvalidArg, "Missing emailId");
+        return MojErrNone;
+    }
 
-    MojObject reply;
-    reply.putBool("returnValue", true);
-    msg->reply(reply);
+    std::string partId;
+    if (!GetStr(payload, "partId", partId)) {
+        // The app maps partId to a part by its _id; it must be a string.
+        MojObject partIdObj;
+        if (payload.get("partId", partIdObj)) {
+            MojString s;
+            partIdObj.stringValue(s);
+            partId = std::string(s.data(), s.length());
+        }
+    }
+    if (partId.empty()) {
+        msg->replyError(MojErrInvalidArg, "Missing partId");
+        return MojErrNone;
+    }
 
-    return MojErrNone;
+    bool subscribe = false;
+    payload.get("subscribe", subscribe);  // 2-arg bool get returns found
+
+    // Reuse the account's existing (warm) client so the Fetch carries its
+    // server/token/protocol state; create one if absent (it will report
+    // "account not ready" if it has no account loaded yet).
+    MojRefCountedPtr<EasClient> client = GetOrCreateClient(accountId);
+
+    MojRefCountedPtr<AttachmentDownloadOp> op(
+        new AttachmentDownloadOp(m_service, client, msg, accountId, emailId,
+                                 partId, subscribe, m_log));
+    return op->Start();
 }
 
+// moveEmail: {accountId, emailIds:[...] (or emailId), destFolderId (or folderId)}.
+// The command resolves emailIds -> EAS serverIds (and their source collections)
+// and destFolderId -> EAS collection id, issues MoveItems, and replies itself.
 MojErr EasBusDispatcher::MoveEmail(MojServiceMessage* msg, MojObject& payload)
 {
     MojLogTrace(m_log);
     MojLogInfo(m_log, "MoveEmail called");
 
-    // TODO: Implement MoveItems command
+    MojObject accountId;
+    if (!payload.get("accountId", accountId)) {
+        msg->replyError(MojErrInvalidArg, "Missing accountId");
+        return MojErrNone;
+    }
 
-    MojObject reply;
-    reply.putBool("returnValue", true);
-    msg->reply(reply);
+    MojObject destFolderId;
+    if (!payload.get("destFolderId", destFolderId) && !payload.get("folderId", destFolderId)) {
+        msg->replyError(MojErrInvalidArg, "Missing destFolderId");
+        return MojErrNone;
+    }
 
+    std::vector<MojObject> emailIds;
+    CollectIds(payload, "emailIds", "emailId", emailIds);
+    if (emailIds.empty()) {
+        msg->replyError(MojErrInvalidArg, "Missing emailIds");
+        return MojErrNone;
+    }
+
+    MojRefCountedPtr<EasClient> client = GetOrCreateClient(accountId);
+    MojRefCountedPtr<EasCommand> cmd(new MoveEmailCommand(*client, msg, emailIds, destFolderId));
+    client->QueueCommand(cmd);
+    // Reply is sent by the command once the server responds.
     return MojErrNone;
 }
 
+// deleteEmail: {accountId, folderId, emailIds:[...] (or emailId), permanent?}.
+// Deletes via a Sync command; by default DeletesAsMoves=1 (to Deleted Items),
+// or permanent (0) when "permanent":true.
 MojErr EasBusDispatcher::DeleteEmail(MojServiceMessage* msg, MojObject& payload)
 {
     MojLogTrace(m_log);
     MojLogInfo(m_log, "DeleteEmail called");
 
-    // TODO: Implement delete via Sync command
+    MojObject accountId;
+    if (!payload.get("accountId", accountId)) {
+        msg->replyError(MojErrInvalidArg, "Missing accountId");
+        return MojErrNone;
+    }
 
-    MojObject reply;
-    reply.putBool("returnValue", true);
-    msg->reply(reply);
+    MojObject folderId;
+    if (!payload.get("folderId", folderId)) {
+        msg->replyError(MojErrInvalidArg, "Missing folderId");
+        return MojErrNone;
+    }
 
+    std::vector<MojObject> emailIds;
+    CollectIds(payload, "emailIds", "emailId", emailIds);
+    if (emailIds.empty()) {
+        msg->replyError(MojErrInvalidArg, "Missing emailIds");
+        return MojErrNone;
+    }
+
+    bool permanent = false;
+    payload.get("permanent", permanent);
+
+    MojRefCountedPtr<EasClient> client = GetOrCreateClient(accountId);
+    MojRefCountedPtr<EasCommand> cmd(
+        new DeleteEmailCommand(*client, msg, folderId, emailIds, /*deletesAsMoves=*/!permanent));
+    client->QueueCommand(cmd);
     return MojErrNone;
 }
 
+// sendMail: {accountId, emailId}. The command reads the composed/outbox email,
+// builds the MIME, sends it (ComposeMail WBXML for 14.0+, raw MIME otherwise),
+// deletes the local copy on success, and replies itself.
 MojErr EasBusDispatcher::SendMail(MojServiceMessage* msg, MojObject& payload)
 {
     MojLogTrace(m_log);
     MojLogInfo(m_log, "SendMail called");
 
-    // TODO: Implement SendMail command
+    MojObject accountId;
+    if (!payload.get("accountId", accountId)) {
+        msg->replyError(MojErrInvalidArg, "Missing accountId");
+        return MojErrNone;
+    }
 
-    MojObject reply;
-    reply.putBool("returnValue", true);
-    msg->reply(reply);
+    MojObject emailId;
+    if (!payload.get("emailId", emailId) && !payload.get("id", emailId)) {
+        msg->replyError(MojErrInvalidArg, "Missing emailId");
+        return MojErrNone;
+    }
 
+    MojRefCountedPtr<EasClient> client = GetOrCreateClient(accountId);
+    MojRefCountedPtr<EasCommand> cmd(new SendMailCommand(*client, msg, emailId));
+    client->QueueCommand(cmd);
     return MojErrNone;
 }
 
+// meetingResponse: {accountId, emailId, response} where response is
+// 1=accept, 2=tentative, 3=decline. (A calendarEventId-based path is not yet
+// wired — calendar sync isn't implemented — so the meeting-request email id is
+// the supported input.)
 MojErr EasBusDispatcher::MeetingResponse(MojServiceMessage* msg, MojObject& payload)
 {
     MojLogTrace(m_log);
     MojLogInfo(m_log, "MeetingResponse called");
 
-    // TODO: Implement MeetingResponse command
+    MojObject accountId;
+    if (!payload.get("accountId", accountId)) {
+        msg->replyError(MojErrInvalidArg, "Missing accountId");
+        return MojErrNone;
+    }
 
-    MojObject reply;
-    reply.putBool("returnValue", true);
-    msg->reply(reply);
+    MojObject emailId;
+    if (!payload.get("emailId", emailId)) {
+        msg->replyError(MojErrInvalidArg, "Missing emailId (calendarEventId not yet supported)");
+        return MojErrNone;
+    }
 
+    MojInt64 response = 0;
+    if (!payload.get("response", response)) {
+        (void)payload.get("userResponse", response);
+    }
+    if (response < 1 || response > 3) {
+        msg->replyError(MojErrInvalidArg, "response must be 1 (accept), 2 (tentative) or 3 (decline)");
+        return MojErrNone;
+    }
+
+    MojRefCountedPtr<EasClient> client = GetOrCreateClient(accountId);
+    MojRefCountedPtr<EasCommand> cmd(
+        new MeetingResponseCommand(*client, msg, emailId, static_cast<int>(response)));
+    client->QueueCommand(cmd);
     return MojErrNone;
 }
 
@@ -933,11 +1397,35 @@ MojErr EasBusDispatcher::SearchGal(MojServiceMessage* msg, MojObject& payload)
     MojLogTrace(m_log);
     MojLogInfo(m_log, "SearchGal called");
 
-    // TODO: Implement Search command for GAL
+    MojObject accountId;
+    if (!payload.get("accountId", accountId)) {
+        msg->replyError(MojErrInvalidArg, "Missing accountId");
+        return MojErrNone;
+    }
 
-    MojObject reply;
-    reply.putBool("returnValue", true);
-    msg->reply(reply);
+    std::string query;
+    if (!GetStr(payload, "query", query)) {
+        msg->replyError(MojErrInvalidArg, "Missing or empty query");
+        return MojErrNone;
+    }
+
+    // Optional result cap (EAS Search <Range> is 0-based; GalSearchCommand turns a
+    // limit of N into "0-(N-1)"). Default to 100; clamp to a sane positive value.
+    MojInt64 limit = 100;
+    (void)payload.get("limit", limit);
+    if (limit < 1)   { limit = 1; }
+    if (limit > 1000) { limit = 1000; }
+
+    // Same client-acquisition pattern as SyncAccount/SyncFolder: GetOrCreateClient
+    // hands back the per-account EasClient (its account/token/protocol version are
+    // loaded from db8 — synchronously if the client is already warm, otherwise the
+    // command sits in the client's queue until the account load completes and the
+    // state machine runs it). The command carries the bus message and replies to it
+    // itself once the Search round trip finishes, so this handler does NOT reply.
+    MojRefCountedPtr<EasClient> client = GetOrCreateClient(accountId);
+    MojRefCountedPtr<GalSearchCommand> cmd(
+        new GalSearchCommand(*client, msg, query, static_cast<int>(limit)));
+    client->QueueCommand(cmd);
 
     return MojErrNone;
 }

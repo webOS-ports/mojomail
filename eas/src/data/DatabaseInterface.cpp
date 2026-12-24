@@ -131,6 +131,62 @@ MojErr DatabaseInterface::PutItems(Signal::SlotRef slot, const std::vector<MojOb
     return m_dbClient.put(slot, items.data(), items.data() + items.size());
 }
 
+MojErr DatabaseInterface::GetById(Signal::SlotRef slot, const MojChar* kindId,
+                                  const MojObject& id)
+{
+    MojDbQuery query;
+    MojErr err = query.from(kindId);
+    MojErrCheck(err);
+    err = query.where("_id", MojDbQuery::OpEq, id);
+    MojErrCheck(err);
+
+    return m_dbClient.find(slot, query);
+}
+
+MojErr DatabaseInterface::GetItemsByIds(Signal::SlotRef slot, const MojChar* kindId,
+                                        const std::vector<MojObject>& ids)
+{
+    if (ids.empty()) {
+        return MojErrNone;
+    }
+
+    MojDbQuery query;
+    MojErr err = query.from(kindId);
+    MojErrCheck(err);
+
+    MojObject idArray(MojObject::TypeArray);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        err = idArray.push(ids[i]);
+        MojErrCheck(err);
+    }
+    err = query.where("_id", MojDbQuery::OpEq, idArray);
+    MojErrCheck(err);
+
+    return m_dbClient.find(slot, query);
+}
+
+MojErr DatabaseInterface::DeleteByIds(Signal::SlotRef slot, const MojChar* kindId,
+                                      const std::vector<MojObject>& ids)
+{
+    if (ids.empty()) {
+        return MojErrNone;
+    }
+
+    MojDbQuery query;
+    MojErr err = query.from(kindId);
+    MojErrCheck(err);
+
+    MojObject idArray(MojObject::TypeArray);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        err = idArray.push(ids[i]);
+        MojErrCheck(err);
+    }
+    err = query.where("_id", MojDbQuery::OpEq, idArray);
+    MojErrCheck(err);
+
+    return m_dbClient.del(slot, query);
+}
+
 MojErr DatabaseInterface::DeleteItemsByServerIds(Signal::SlotRef slot, const MojObject& folderId,
                                                  const std::vector<std::string>& serverIds,
                                                  const MojChar* kindId)

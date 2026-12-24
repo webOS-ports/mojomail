@@ -125,6 +125,21 @@ public:
     // restart), then sync. See m_syncAfterFolderSync / the cold-client path.
     void LoadFoldersFromDatabase();
 
+    // Folder working-set lookups (populated by FolderSync; see m_folders). Used by
+    // the mail-action commands to turn a folder db8 _id (or EAS server id) handed
+    // over the bus into the EAS collection id the protocol needs.
+    // folderId may be either the db8 _id or the EAS serverId. Returns false if the
+    // folder is not in the in-memory working set.
+    bool GetFolderServerId(const MojObject& folderId, std::string& serverIdOut) const;
+    // Map an EAS collection (server) id back to the folder's db8 _id.
+    bool GetFolderIdByServerId(const std::string& serverId, MojObject& folderIdOut) const;
+    // Current per-folder Sync key (by EAS server id), or "" if unknown.
+    std::string GetFolderSyncKeyByServerId(const std::string& serverId) const;
+    // Update the in-memory per-folder Sync key after a standalone Sync (e.g. the
+    // delete-via-Sync in DeleteEmailCommand). Not persisted: on a cold restart the
+    // stale key simply triggers a Status-3 resync of that folder, which self-heals.
+    void UpdateFolderSyncKey(const std::string& serverId, const std::string& newSyncKey);
+
     // Protocol info
     std::string GetProtocolVersion() const { return m_protocolVersion; }
     void SetProtocolVersion(const std::string& version) { m_protocolVersion = version; }

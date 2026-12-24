@@ -58,6 +58,7 @@ EasCommand::EasCommand(EasClient& client, EasCommandType::Type type, Priority pr
     , m_log(s_log)
     , m_running(false)
     , m_cancelled(false)
+    , m_contentType("application/vnd.ms-sync.wbxml")
 {
 }
 
@@ -140,7 +141,7 @@ std::string EasCommand::BuildRequestUrl(const std::string& command)
 void EasCommand::SetRequestHeaders(std::vector<std::string>& headers)
 {
     // Set common EAS headers
-    headers.push_back("Content-Type: application/vnd.ms-sync.wbxml");
+    headers.push_back("Content-Type: " + m_contentType);
 
     // Protocol version
     if (!m_client.GetProtocolVersion().empty()) {
@@ -184,7 +185,14 @@ void EasNetworkCommand::Run()
 
 void EasNetworkCommand::SendRequest(const std::vector<unsigned char>& wbxml)
 {
-    MojLogInfo(m_log, "Sending request: %zu bytes", wbxml.size());
+    SendRequest(wbxml, "application/vnd.ms-sync.wbxml");
+}
+
+void EasNetworkCommand::SendRequest(const std::vector<unsigned char>& wbxml,
+                                    const std::string& contentType)
+{
+    m_contentType = contentType;
+    MojLogInfo(m_log, "Sending request: %zu bytes (%s)", wbxml.size(), m_contentType.c_str());
 
     // Build URL
     std::string url = BuildRequestUrl(GetCommandName());

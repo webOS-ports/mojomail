@@ -85,6 +85,22 @@ public:
     // object by the relevant adapter (EasEmailAdapter etc.) before being passed in.
     virtual MojErr PutItems(Signal::SlotRef slot, const std::vector<MojObject>& items);
 
+    // Fetch a single record by its db8 _id (used by the mail-action commands to
+    // resolve an emailId handed over the bus into its full db object / serverId).
+    virtual MojErr GetById(Signal::SlotRef slot, const MojChar* kindId, const MojObject& id);
+
+    // Fetch every record of kindId whose _id is in ids ("_id in [...]" — _id is
+    // always indexed). Used to resolve a batch of emailIds to their serverIds for
+    // Move/Delete.
+    virtual MojErr GetItemsByIds(Signal::SlotRef slot, const MojChar* kindId,
+                                 const std::vector<MojObject>& ids);
+
+    // Delete every record of kindId whose _id is in ids. Used to drop the local
+    // copy of messages after a successful server-side action (e.g. the outbox
+    // draft after SendMail).
+    virtual MojErr DeleteByIds(Signal::SlotRef slot, const MojChar* kindId,
+                               const std::vector<MojObject>& ids);
+
     // One query, one async round trip for every delete in a sync batch — builds a
     // "serverId in [...]" query (MojDbQuery supports an array-valued OpEq for this;
     // see MojDbQuery::MatchOp::definesOrder()'s TypeArray check) rather than firing

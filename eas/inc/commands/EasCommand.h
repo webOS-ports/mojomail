@@ -86,6 +86,10 @@ protected:
     MojLogger&      m_log;
     bool            m_running;
     bool            m_cancelled;
+    // Content-Type sent with the POST body. Defaults to the WBXML type every EAS
+    // command uses; SendMailCommand's protocol-12.x path overrides it to send the
+    // raw MIME message as the body (see EasNetworkCommand::SendRequest overload).
+    std::string     m_contentType;
 };
 
 /**
@@ -102,6 +106,11 @@ public:
 protected:
     void SendRequest();
     void SendRequest(const std::vector<unsigned char>& wbxml);
+    // Send an arbitrary request body with an explicit Content-Type. Used by
+    // SendMailCommand to POST a raw RFC822 MIME message (protocol < 14.0) instead
+    // of a WBXML document. The WBXML SendRequest above delegates here with the
+    // standard application/vnd.ms-sync.wbxml type.
+    void SendRequest(const std::vector<unsigned char>& body, const std::string& contentType);
     void SendOptionsRequest();
 
     virtual void HandleHttpResponse(int statusCode,
