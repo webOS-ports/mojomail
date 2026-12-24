@@ -312,6 +312,20 @@ void EasClient::StartPing()
         return;
     }
 
+    // Honor the account's sync frequency. DirectPush (a held ping connection that
+    // delivers changes in real time) is used only in "push" mode, i.e.
+    // syncFrequencyMins == 0. For a fixed interval or manual sync we must NOT hold
+    // a ping open — the scheduled trigger (the token-bridge daemon, or an
+    // activitymanager activity) drives a periodic syncAccount instead, and the
+    // account simply sits idle between syncs.
+    if (m_account && m_account->GetSyncFrequency() != 0) {
+        MojLogInfo(m_log,
+                   "Not starting push for %s: sync frequency is %d min (not push); "
+                   "scheduled sync will drive updates",
+                   m_accountIdString.c_str(), m_account->GetSyncFrequency());
+        return;
+    }
+
     MojLogInfo(m_log, "Starting ping for account %s", m_accountIdString.c_str());
     m_pingActive = true;
     SetState(State_Pinging);
