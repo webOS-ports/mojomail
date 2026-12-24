@@ -358,6 +358,22 @@ std::string EasEmailAdapter::MakeSummary(const std::string& body, bool isHtml)
         }
     }
 
+    // Truncation may have cut a multibyte UTF-8 character in half; drop any
+    // partial trailing sequence so the snippet stays valid UTF-8 (and therefore
+    // valid JSON -- an invalid string fails the whole db8 put with -3969).
+    size_t n = out.size();
+    size_t cont = 0;
+    while (cont < n && (static_cast<unsigned char>(out[n - 1 - cont]) & 0xC0) == 0x80) {
+        ++cont;  // count trailing continuation bytes (10xxxxxx)
+    }
+    if (cont < n) {
+        unsigned char lead = static_cast<unsigned char>(out[n - 1 - cont]);
+        size_t need = (lead >= 0xF0) ? 4 : (lead >= 0xE0) ? 3 : (lead >= 0xC0) ? 2 : 1;
+        if (need > 1 && cont + 1 < need) {
+            out.erase(n - 1 - cont);  // incomplete char: drop the lead + its continuations
+        }
+    }
+
     // Trim a trailing space.
     if (!out.empty() && out[out.length() - 1] == ' ') {
         out.erase(out.length() - 1);
