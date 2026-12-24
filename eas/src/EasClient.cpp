@@ -777,11 +777,13 @@ void EasClient::QueueSyncCommands()
     for (size_t i = 0; i < m_folders.size(); ++i) {
         const EasFolder& folder = m_folders[i];
 
-        // Only sync folder types the account has enabled (matches the feature
-        // flags the wizard/account template exposes — MAIL is always on).
-        if (folder.IsCalendarFolder() && !m_account->IsCalendarEnabled()) continue;
-        if (folder.IsContactsFolder() && !m_account->IsContactsEnabled()) continue;
-        if (folder.IsTasksFolder() && !m_account->IsTasksEnabled()) continue;
+        // Only Email collections are wired end-to-end (EasEmailAdapter + the
+        // com.palm.email.eas kind). Calendar/Contacts/Tasks/Notes — and folders
+        // whose type doesn't map to a class — have no adapter yet, so syncing
+        // them fails at the protocol level or stores a raw, kind-less item the
+        // db rejects with -3969 ("invalid json"), which also fails the whole
+        // batch. Skip them until those collections are implemented.
+        if (folder.GetCollectionClass() != "Email") continue;
 
         MojRefCountedPtr<SyncCommand> cmd(new SyncCommand(*this, folder.GetId()));
         cmd->SetFolderServerId(folder.GetServerId());
@@ -798,6 +800,10 @@ void EasClient::QueuePingCommand()
     MojRefCountedPtr<PingCommand> cmd(new PingCommand(*this));
     cmd->SetHeartbeatInterval(m_pingHeartbeat);
     for (size_t i = 0; i < m_folders.size(); ++i) {
+        // Monitor only Email folders — the others aren't synced (see
+        // QueueSyncCommands), and a non-Email class in the Ping request trips a
+        // "Ping syntax/param error" from the server.
+        if (m_folders[i].GetCollectionClass() != "Email") continue;
         cmd->AddFolder(m_folders[i].GetServerId(), m_folders[i].GetCollectionClass());
     }
     QueueCommand(cmd);
