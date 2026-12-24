@@ -63,6 +63,12 @@ public:
     virtual MojErr DeleteByAccountId(Signal::SlotRef slot, const MojChar* kindId,
                                      const MojObject& accountId);
 
+    // Delete every email whose folderId is in folderIds. com.palm.email.eas is
+    // indexed by folderId (not accountId), so an account's mail must be purged per
+    // folder, mirroring how it is synced and saved.
+    virtual MojErr DeleteEmailsByFolderIds(Signal::SlotRef slot,
+                                           const std::vector<MojObject>& folderIds);
+
     // Folders (kind com.palm.folder.eas:1)
     virtual MojErr SaveFolders(Signal::SlotRef slot, const std::vector<MojObject>& folders);
     // Load every folder belonging to accountId — used to repopulate a cold client's

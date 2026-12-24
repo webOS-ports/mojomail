@@ -77,6 +77,7 @@ EasClient::EasClient(MojLunaService* service,
     , m_delFoldersSlot(this, &EasClient::PurgeResponse)
     , m_delAccountSlot(this, &EasClient::PurgeResponse)
     , m_loadFoldersSlot(this, &EasClient::LoadFoldersResponse)
+    , m_purgeFoldersSlot(this, &EasClient::PurgeFoldersResponse)
 {
     // Convert account ID to string for logging
     MojString idStr;
@@ -366,13 +367,48 @@ void EasClient::PurgeAccountData()
 
     MojLogInfo(m_log, "Purging db8 data for account %s", m_accountIdString.c_str());
 
-    // Fire-and-forget deletes, child kinds first. mojomail-eas owns these kinds so
-    // the deletes succeed here where the Accounts service's own del is refused.
-    // The client is deliberately left alive by the caller until these complete
-    // (the slots own the in-flight requests).
-    (void)m_dbInterface->DeleteByAccountId(m_delEmailsSlot,  _T("com.palm.email.eas:1"),  m_accountId);
+    // Look up the account's folders first: com.palm.email.eas is indexed by
+    // folderId (not accountId), so the mail has to be deleted per folder.
+    // PurgeFoldersResponse() does the mail/folder/account deletes once the folder
+    // list is in hand. The client is deliberately left alive by the caller until
+    // these complete (the slots own the in-flight requests).
+    MojErr err = m_dbInterface->GetFolders(m_purgeFoldersSlot, m_accountId);
+    if (err != MojErrNone) {
+        MojLogError(m_log, "PurgeAccountData: folder lookup failed to issue: %d", (int)err);
+        // Still drop the folder + account records so the account does not linger.
+        (void)m_dbInterface->DeleteByAccountId(m_delFoldersSlot, _T("com.palm.folder.eas:1"), m_accountId);
+        (void)m_dbInterface->DeleteByAccountId(m_delAccountSlot, _T("com.palm.eas.account:1"), m_accountId);
+    }
+}
+
+MojErr EasClient::PurgeFoldersResponse(MojObject& response, MojErr errCode)
+{
+    MojLogTrace(m_log);
+
+    std::vector<MojObject> folderIds;
+    if (errCode != MojErrNone) {
+        MojLogWarning(m_log, "PurgeAccountData: folder lookup failed: %d", (int)errCode);
+    } else {
+        MojObject results;
+        if (response.get("results", results)) {
+            for (MojObject::ConstArrayIterator it = results.arrayBegin();
+                 it != results.arrayEnd(); ++it) {
+                MojObject id;
+                if (it->get("_id", id)) {
+                    folderIds.push_back(id);
+                }
+            }
+        }
+    }
+
+    MojLogInfo(m_log, "Purging %zu folders' mail for account %s",
+               folderIds.size(), m_accountIdString.c_str());
+
+    // Mail first (by folderId), then the folders, then the account record.
+    (void)m_dbInterface->DeleteEmailsByFolderIds(m_delEmailsSlot, folderIds);
     (void)m_dbInterface->DeleteByAccountId(m_delFoldersSlot, _T("com.palm.folder.eas:1"), m_accountId);
     (void)m_dbInterface->DeleteByAccountId(m_delAccountSlot, _T("com.palm.eas.account:1"), m_accountId);
+    return MojErrNone;
 }
 
 MojErr EasClient::PurgeResponse(MojObject& response, MojErr errCode)

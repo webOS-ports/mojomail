@@ -45,6 +45,30 @@ MojErr DatabaseInterface::SaveAccount(Signal::SlotRef slot, const MojObject& acc
     return m_dbClient.put(slot, &accountObj, &accountObj + 1);
 }
 
+MojErr DatabaseInterface::DeleteEmailsByFolderIds(Signal::SlotRef slot,
+                                                  const std::vector<MojObject>& folderIds)
+{
+    if (folderIds.empty()) {
+        return MojErrNone;
+    }
+
+    MojDbQuery query;
+    MojErr err = query.from("com.palm.email.eas:1");
+    MojErrCheck(err);
+
+    MojObject folderIdArray(MojObject::TypeArray);
+    for (size_t i = 0; i < folderIds.size(); ++i) {
+        err = folderIdArray.push(folderIds[i]);
+        MojErrCheck(err);
+    }
+    // folderId is the leading property of the email kind's indexes, so an
+    // array-valued equality ("folderId in [...]") is index-backed.
+    err = query.where("folderId", MojDbQuery::OpEq, folderIdArray);
+    MojErrCheck(err);
+
+    return m_dbClient.del(slot, query);
+}
+
 MojErr DatabaseInterface::GetFolders(Signal::SlotRef slot, const MojObject& accountId)
 {
     MojDbQuery query;

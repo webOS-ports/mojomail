@@ -178,9 +178,14 @@ protected:
     // com.palm.service.accounts/readCredentials response (for SeedAccountWithCredentials)
     MojErr ReadCredentialsResponse(MojObject& response, MojErr errCode);
 
-    // Shared response handler for the three PurgeAccountData() deletes (logs the
-    // deleted count / any error; the teardown is otherwise fire-and-forget).
+    // Shared response handler for PurgeAccountData()'s deletes (logs the deleted
+    // count / any error; the teardown is otherwise fire-and-forget).
     MojErr PurgeResponse(MojObject& response, MojErr errCode);
+
+    // Response for PurgeAccountData()'s folder lookup: collects the account's
+    // folder ids, deletes their mail (email.eas is indexed by folderId, not
+    // accountId), then deletes the folders and the account record.
+    MojErr PurgeFoldersResponse(MojObject& response, MojErr errCode);
 
     // Response for LoadFoldersFromDatabase(): rebuild m_folders, then sync.
     MojErr LoadFoldersResponse(MojObject& response, MojErr errCode);
@@ -255,6 +260,7 @@ protected:
     MojDbClient::Signal::Slot<EasClient>    m_delAccountSlot;
 
     MojDbClient::Signal::Slot<EasClient>    m_loadFoldersSlot;
+    MojDbClient::Signal::Slot<EasClient>    m_purgeFoldersSlot;
 };
 
 #endif /* EASCLIENT_H_ */
