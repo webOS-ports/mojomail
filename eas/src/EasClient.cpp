@@ -65,6 +65,7 @@ EasClient::EasClient(MojLunaService* service,
     , m_state(State_NeedsAccountInfo)
     , m_pingActive(false)
     , m_pingHeartbeat(540)  // Default 9 minutes
+    , m_syncAfterFolderSync(false)
     , m_saveInFlight(false)
     , m_saveAgain(false)
     , m_saveSlot2(false)
@@ -449,16 +450,28 @@ MojErr EasClient::GetAccountResponse(MojObject& response, MojErr errCode)
                        m_accountIdString.c_str());
             SetAccount(merged);        // already provisioned -> SetAccount() -> State_Idle
             SaveAccountToDatabase();   // persist the refreshed token in place (_id/_rev kept)
-            if (m_state == State_Idle) {
-                // A freshly (re)created client is not pinging yet; kick a sync so mail
-                // comes down and DirectPush resumes with the new token. If the loaded
-                // record was only partly provisioned, SetAccount() left us mid-handshake
-                // instead and this is skipped (the handshake starts the ping itself).
+
+            if (m_folders.empty()) {
+                // Cold client (fresh process after a restart): the account is
+                // provisioned in db but our in-memory folder working set is empty,
+                // so a straight sync/ping would have nothing to act on ("no folders
+                // to monitor"). Run an incremental FolderSync (cheap — uses the
+                // stored folderSyncKey) to repopulate m_folders, then sync + push.
+                m_syncAfterFolderSync = true;
+                SetState(State_NeedsFolderSync);
+                CheckQueue();
+            } else if (m_state == State_Idle) {
+                // Warm client: folders already in memory (same process just got a
+                // token refresh) — kick a sync so mail comes down and, in push mode,
+                // DirectPush resumes with the new token.
                 SyncAccount();
             }
         } else {
             MojLogInfo(m_log, "Seeding new account %s (first login)", m_accountIdString.c_str());
             seed->SetAccountId(m_accountId);
+            // Pull mail (and start push) as soon as the initial FolderSync lands,
+            // rather than waiting for an external syncAccount call.
+            m_syncAfterFolderSync = true;
             SetAccount(seed);          // no record yet -> full OPTIONS/Provision/FolderSync
         }
         return MojErrNone;
@@ -799,7 +812,16 @@ void EasClient::FolderSyncSuccess(const std::string& syncKey,
 
     // Move to idle
     SetState(State_Idle);
-    CheckQueue();
+
+    if (m_syncAfterFolderSync) {
+        // A seed/refresh asked for a sync once the folder list was in hand (first
+        // login, or a cold client that just repopulated m_folders). Pull mail now;
+        // CommandComplete() then starts DirectPush when the account is in push mode.
+        m_syncAfterFolderSync = false;
+        SyncAccount();
+    } else {
+        CheckQueue();
+    }
 }
 
 void EasClient::FolderSyncRequired()

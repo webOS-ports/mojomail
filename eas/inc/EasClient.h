@@ -214,6 +214,14 @@ protected:
     bool            m_pingActive;
     int             m_pingHeartbeat;
 
+    // Set when a seed/refresh needs a sync (and, in push mode, DirectPush) to run
+    // once the account's folder list is in hand. FolderSyncSuccess() checks it and
+    // calls SyncAccount() instead of just going idle, so a freshly created account
+    // — or a cold client after a restart, whose in-memory m_folders is empty until
+    // a FolderSync repopulates it — actually pulls mail without waiting for an
+    // external syncAccount call.
+    bool            m_syncAfterFolderSync;
+
     // Account-save serialization. OptionsSuccess/ProvisionSuccess/FolderSyncSuccess
     // can each call SaveAccountToDatabase() before the first save's response has
     // captured the assigned _id; without this guard every such put has no _id and
