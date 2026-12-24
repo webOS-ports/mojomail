@@ -372,6 +372,46 @@ MojErr EasClient::GetAccountResponse(MojObject& response, MojErr errCode)
         found = results.at(0, accountObj);
     }
 
+    // Seed/refresh path (SeedAccount): a fresh account carrying new credentials is
+    // waiting to be merged with whatever is already in the database, so the save
+    // updates in place (no duplicate rows) and an already-provisioned account does
+    // not re-run the whole OPTIONS/Provision/FolderSync handshake on a refresh.
+    if (m_seedAccount.get()) {
+        boost::shared_ptr<EasAccount> seed = m_seedAccount;
+        m_seedAccount.reset();
+
+        if (found) {
+            // Existing record: keep its _id/_rev + provisioning and apply only the
+            // refreshed bearer token (plus server/device if the seed supplied them).
+            boost::shared_ptr<EasAccount> merged(new EasAccount());
+            merged->FromDatabase(accountObj);
+            if (!seed->GetAccessToken().empty())  merged->SetAccessToken(seed->GetAccessToken());
+            if (seed->GetTokenExpiry() > 0)       merged->SetTokenExpiry(seed->GetTokenExpiry());
+            if (!seed->GetRefreshToken().empty()) merged->SetRefreshToken(seed->GetRefreshToken());
+            if (!seed->GetServerUrl().empty())    merged->SetServerUrl(seed->GetServerUrl());
+            if (!seed->GetUsername().empty())     merged->SetUsername(seed->GetUsername());
+            if (!seed->GetDeviceId().empty())     merged->SetDeviceId(seed->GetDeviceId());
+            if (!seed->GetDeviceType().empty())   merged->SetDeviceType(seed->GetDeviceType());
+
+            MojLogInfo(m_log, "Refreshing existing account %s (token updated in place, no re-provision)",
+                       m_accountIdString.c_str());
+            SetAccount(merged);        // already provisioned -> SetAccount() -> State_Idle
+            SaveAccountToDatabase();   // persist the refreshed token in place (_id/_rev kept)
+            if (m_state == State_Idle) {
+                // A freshly (re)created client is not pinging yet; kick a sync so mail
+                // comes down and DirectPush resumes with the new token. If the loaded
+                // record was only partly provisioned, SetAccount() left us mid-handshake
+                // instead and this is skipped (the handshake starts the ping itself).
+                SyncAccount();
+            }
+        } else {
+            MojLogInfo(m_log, "Seeding new account %s (first login)", m_accountIdString.c_str());
+            seed->SetAccountId(m_accountId);
+            SetAccount(seed);          // no record yet -> full OPTIONS/Provision/FolderSync
+        }
+        return MojErrNone;
+    }
+
     if (!found) {
         MojLogError(m_log, "Account %s not found in database (first login — creating fresh record)",
                     m_accountIdString.c_str());
@@ -396,12 +436,17 @@ void EasClient::SeedAccount(const boost::shared_ptr<EasAccount>& account)
 {
     MojLogTrace(m_log);
 
-    // Pretend we just came back from the database so SetAccount() advances the
-    // state machine (NeedsOptions/Provision/FolderSync) instead of waiting for a
-    // GetAccount round-trip against a record that does not exist yet. The record
-    // is created on the first SaveAccountToDatabase() during OPTIONS/Provision.
+    // Look up any existing eas.account record for this accountId FIRST, so a repeat
+    // seed — another accountCreated, or an accountUpdated token refresh — updates
+    // the one record in place instead of creating a duplicate (a db8 put with no
+    // _id always creates a new row). The fresh server/token travel on `account`;
+    // GetAccountResponse() merges them onto the loaded record when one exists
+    // (keeping its _id/_rev and OPTIONS/Provision/FolderSync state so we do not
+    // re-provision), or uses `account` as-is for a genuine first login. The record
+    // is created on the first SaveAccountToDatabase() during that handshake.
+    m_seedAccount = account;
     SetState(State_GettingAccount);
-    SetAccount(account);
+    GetAccountFromDatabase();
 }
 
 void EasClient::SeedAccountWithCredentials(const boost::shared_ptr<EasAccount>& account)

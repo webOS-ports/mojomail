@@ -79,10 +79,12 @@ public:
 
     // Account management
     void SetAccount(const boost::shared_ptr<EasAccount>& account);
-    // First-login seed: inject a fully-populated account (server + token) straight
-    // into the state machine, bypassing the empty-database fetch. Used by
-    // accountCreated when the Accounts framework hands us credentials so the very
-    // first OPTIONS/Provision/FolderSync carries the bearer token.
+    // Seed (or refresh) an account from a fully-populated object (server + token).
+    // Looks up any existing db record for this accountId first: on a first login it
+    // runs the full OPTIONS/Provision/FolderSync handshake, on a repeat
+    // (accountCreated again, or an accountUpdated token refresh) it overlays the new
+    // token onto the existing record and resumes sync without re-provisioning or
+    // creating a duplicate row. Used by accountCreated/accountUpdated.
     void SeedAccount(const boost::shared_ptr<EasAccount>& account);
     // Like SeedAccount, but the bearer token is not in hand: the account carries
     // server/username/deviceId, and the OAuth access token lives in the Accounts
@@ -172,6 +174,12 @@ protected:
     EasBusDispatcher*                       m_busDispatcher;
     boost::shared_ptr<DatabaseInterface>    m_dbInterface;
     boost::shared_ptr<EasAccount>           m_account;
+    // Account handed to SeedAccount() while its GetAccountFromDatabase() lookup is
+    // in flight. It carries the fresh server/token; GetAccountResponse() merges it
+    // with any existing db record (keeping that record's _id/_rev + provisioning)
+    // so a re-seed or token refresh updates the one row in place instead of
+    // creating a duplicate. Cleared as soon as GetAccountResponse() consumes it.
+    boost::shared_ptr<EasAccount>           m_seedAccount;
     boost::shared_ptr<CommandManager>       m_commandManager;
     boost::shared_ptr<PowerManager>         m_powerManager;
 

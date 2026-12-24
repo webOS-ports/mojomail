@@ -508,9 +508,45 @@ MojErr EasBusDispatcher::AccountUpdated(MojServiceMessage* msg, MojObject& paylo
         return MojErrNone;
     }
 
-    // Get client and update its settings
     MojRefCountedPtr<EasClient> client = GetOrCreateClient(accountId);
-    // TODO: Update client settings
+
+    // A refreshed OAuth bearer token arrives here: the token-bridge daemon calls
+    // accountUpdated each time it mints a new one (and once on its startup, which
+    // is what restarts sync after a reboot). Accept the same credential shapes as
+    // AccountCreated — inline accessToken, config.accessToken, or
+    // credentials.common.{accessToken,expiry}. Everything else about the account
+    // (server, deviceId, provisioning) is already in the database, so SeedAccount()
+    // loads it and overlays just the token, updating the single record in place and
+    // resuming sync/DirectPush — no duplicate row, no re-provision.
+    MojObject config, creds, credsCommon;
+    (void)payload.get("config", config);
+    (void)payload.get("credentials", creds);
+    bool haveCommon = creds.get("common", credsCommon);
+
+    std::string accessToken, refreshToken;
+    (void)(GetStr(payload, "accessToken", accessToken) ||
+           GetStr(config,  "accessToken", accessToken) ||
+           GetStr(credsCommon, "accessToken", accessToken));
+    (void)(GetStr(payload, "refreshToken", refreshToken) ||
+           GetStr(config,  "refreshToken", refreshToken) ||
+           GetStr(credsCommon, "refreshToken", refreshToken));
+    MojInt64 tokenExpiry = 0;
+    if (haveCommon) { credsCommon.get("expiry", tokenExpiry); }
+
+    boost::shared_ptr<EasAccount> account(new EasAccount());
+    account->SetAccountId(accountId);
+    account->SetAccessToken(accessToken);
+    account->SetRefreshToken(refreshToken);
+    account->SetTokenExpiry(tokenExpiry);
+
+    if (!accessToken.empty()) {
+        MojLogInfo(m_log, "AccountUpdated: applying refreshed inline token and resuming sync");
+        client->SeedAccount(account);
+    } else {
+        // No inline token: it lives in the Accounts keystore. Fetch + apply it.
+        MojLogInfo(m_log, "AccountUpdated: no inline token; fetching from Accounts keystore");
+        client->SeedAccountWithCredentials(account);
+    }
 
     MojObject reply;
     reply.putBool("returnValue", true);
