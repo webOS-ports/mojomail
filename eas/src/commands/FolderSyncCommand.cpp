@@ -118,6 +118,11 @@ public:
                 break;
             case EasTagCode::FolderHierarchy_Type:
                 m_currentFolder.SetType(static_cast<EasFolderType::Type>(atoi(text.c_str())));
+                // Favorite the Inbox by default so it shows in the Email app's
+                // unified/favorites view, matching imap/pop.
+                if (m_currentFolder.GetType() == EasFolderType::DefaultInbox) {
+                    m_currentFolder.SetFavorite(true);
+                }
                 break;
             default:
                 break;

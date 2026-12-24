@@ -20,6 +20,7 @@
 
 EasFolder::EasFolder()
     : m_type(EasFolderType::Unknown)
+    , m_favorite(false)
 {
 }
 
@@ -65,6 +66,12 @@ MojErr EasFolder::FromDatabase(const MojObject& obj)
         m_type = static_cast<EasFolderType::Type>(intVal);
     }
 
+    // Preserve the favorite flag across reloads (defaults false if absent).
+    bool fav = false;
+    if (obj.get("favorite", fav)) {
+        m_favorite = fav;
+    }
+
     return MojErrNone;
 }
 
@@ -92,6 +99,9 @@ MojErr EasFolder::ToDatabase(MojObject& obj) const
     err = obj.putInt("type", static_cast<int>(m_type));
     MojErrCheck(err);
     err = obj.putString("syncKey", m_syncKey.c_str());
+    MojErrCheck(err);
+    // Surfaced in the Email app's unified/favorites view (Inbox defaults on).
+    err = obj.putBool("favorite", m_favorite);
     MojErrCheck(err);
 
     return MojErrNone;
