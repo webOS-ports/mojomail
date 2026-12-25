@@ -324,11 +324,30 @@ int64_t EasEventAdapter::ParseEasDate(const std::string& dateStr)
     struct tm tm = {};
     int msec = 0;
 
-    int parsed = sscanf(dateStr.c_str(), "%d-%d-%dT%d:%d:%d.%dZ",
+    // EAS dates use the compact/basic ISO 8601 form with no separators,
+    // yyyyMMddTHHmmss[.fff]Z (e.g. 20261225T090000Z), per [MS-ASCAL] 2.2.2.9
+    // and the DateTime data type. The width-limited conversions ("%4d%2d%2d")
+    // keep the fields from running together. This is the format Exchange
+    // actually sends; the extended form below is only a defensive fallback.
+    int parsed = sscanf(dateStr.c_str(), "%4d%2d%2dT%2d%2d%2d.%dZ",
                         &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
                         &tm.tm_hour, &tm.tm_min, &tm.tm_sec, &msec);
-
     if (parsed < 6) {
+        msec = 0;
+        parsed = sscanf(dateStr.c_str(), "%4d%2d%2dT%2d%2d%2dZ",
+                        &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
+                        &tm.tm_hour, &tm.tm_min, &tm.tm_sec);
+    }
+
+    // Fallback: extended ISO 8601 (yyyy-MM-ddTHH:mm:ss[.fff]Z).
+    if (parsed < 6) {
+        msec = 0;
+        parsed = sscanf(dateStr.c_str(), "%d-%d-%dT%d:%d:%d.%dZ",
+                        &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
+                        &tm.tm_hour, &tm.tm_min, &tm.tm_sec, &msec);
+    }
+    if (parsed < 6) {
+        msec = 0;
         parsed = sscanf(dateStr.c_str(), "%d-%d-%dT%d:%d:%dZ",
                         &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
                         &tm.tm_hour, &tm.tm_min, &tm.tm_sec);
@@ -352,10 +371,13 @@ std::string EasEventAdapter::FormatEasDate(int64_t timestamp)
     struct tm tm;
     gmtime_r(&secs, &tm);
 
+    (void)msec;  // EAS DateTime is whole-second; millis are not transmitted.
+
+    // Emit the compact/basic form Exchange expects, yyyyMMddTHHmmssZ.
     char buf[96];
-    snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+    snprintf(buf, sizeof(buf), "%04d%02d%02dT%02d%02d%02dZ",
              tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-             tm.tm_hour, tm.tm_min, tm.tm_sec, msec);
+             tm.tm_hour, tm.tm_min, tm.tm_sec);
 
     return buf;
 }

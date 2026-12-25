@@ -122,6 +122,13 @@ private:
     MojErr GetTaskListResponse(MojObject& response, MojErr errCode);
     MojErr CreateTaskListResponse(MojObject& response, MojErr errCode);
 
+    // Calendar events require a calendarId pointing at a com.palm.calendar record,
+    // or the Calendar app shows no calendar and no events. Before the first event
+    // store, find the account's EAS calendar (or create one) and cache its _id;
+    // GetCalendarResponse/CreateCalendarResponse re-enter SaveItemsToDatabase.
+    MojErr GetCalendarResponse(MojObject& response, MojErr errCode);
+    MojErr CreateCalendarResponse(MojObject& response, MojErr errCode);
+
     // Persist this folder's advanced syncKey to db8 so a restart resumes
     // incrementally instead of re-priming (which duplicates every item).
     MojErr UpdateFolderSyncKeyResponse(MojObject& response, MojErr errCode);
@@ -169,6 +176,10 @@ private:
     MojObject           m_taskListId;        // undefined until resolved
     bool                m_taskListResolved;
 
+    // Calendar resolution (Calendar class only)
+    MojObject           m_calendarId;        // undefined until resolved
+    bool                m_calendarResolved;
+
     // Dedup: resolved once per save; holds the existing serverId->_id mapping found
     // in this folder so matching upserts become merges instead of duplicate creates.
     bool                m_existingIdsResolved;
@@ -180,6 +191,8 @@ private:
     MojDbClient::Signal::Slot<SyncCommand>  m_deleteItemsSlot;
     MojDbClient::Signal::Slot<SyncCommand>  m_getTaskListSlot;
     MojDbClient::Signal::Slot<SyncCommand>  m_createTaskListSlot;
+    MojDbClient::Signal::Slot<SyncCommand>  m_getCalendarSlot;
+    MojDbClient::Signal::Slot<SyncCommand>  m_createCalendarSlot;
     MojDbClient::Signal::Slot<SyncCommand>  m_updateFolderSyncKeySlot;
     MojDbClient::Signal::Slot<SyncCommand>  m_getExistingIdsSlot;
 };

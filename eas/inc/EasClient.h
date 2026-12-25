@@ -97,6 +97,14 @@ public:
     std::string GetAccountIdString() const { return m_accountIdString; }
     bool HasAccount() const;
 
+    // Cache of the account's single EAS calendar _id, shared across every Calendar
+    // SyncCommand (there is one per window). The first command resolves it (find or
+    // create) and caches it here; the rest reuse it, so a multi-window Calendar
+    // prime does not race to create duplicate "Exchange" calendar records.
+    bool HasCachedCalendarId() const { return m_calendarIdKnown; }
+    const MojObject& CachedCalendarId() const { return m_calendarId; }
+    void SetCachedCalendarId(const MojObject& id) { m_calendarId = id; m_calendarIdKnown = true; }
+
     // State management
     State GetState() const { return m_state; }
     void SetState(State state);
@@ -233,6 +241,8 @@ protected:
 
     MojObject       m_accountId;
     std::string     m_accountIdString;
+    MojObject       m_calendarId;           // account's EAS calendar _id (see HasCachedCalendarId)
+    bool            m_calendarIdKnown = false;
     MojLogger&      m_log;
     State           m_state;
 

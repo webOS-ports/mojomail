@@ -848,12 +848,15 @@ SyncCommand::SyncCommand(EasClient& client, const MojObject& folderId)
     , m_status(0)
     , m_moreAvailable(false)
     , m_taskListResolved(false)
+    , m_calendarResolved(false)
     , m_existingIdsResolved(false)
     , m_putItemsSlot(this, &SyncCommand::PutItemsResponse)
     , m_mergeItemsSlot(this, &SyncCommand::PutItemsResponse)
     , m_deleteItemsSlot(this, &SyncCommand::DeleteItemsResponse)
     , m_getTaskListSlot(this, &SyncCommand::GetTaskListResponse)
     , m_createTaskListSlot(this, &SyncCommand::CreateTaskListResponse)
+    , m_getCalendarSlot(this, &SyncCommand::GetCalendarResponse)
+    , m_createCalendarSlot(this, &SyncCommand::CreateCalendarResponse)
     , m_updateFolderSyncKeySlot(this, &SyncCommand::UpdateFolderSyncKeyResponse)
     , m_getExistingIdsSlot(this, &SyncCommand::GetExistingIdsResponse)
 {
@@ -1217,26 +1220,14 @@ void SyncCommand::SaveItemsToDatabase()
     const bool haveUpserts = !m_serverAdds.empty() || !m_serverChanges.empty();
     const MojChar* kind = CollectionKind();
 
-    // Dedup: before the first store, map this folder's existing serverId -> _id so a
-    // re-synced Add or a server <Change> updates the existing row (merge) instead of
-    // inserting a duplicate (blind put). Without this, routine pushes and any
-    // re-prime multiply every message. Resolved once; GetExistingIdsResponse pages
-    // through the folder (db8 caps a find at 500) filling m_existingIds, then
-    // re-enters here.
-    if (haveUpserts && kind != NULL && !m_existingIdsResolved) {
-        MojErr err = db->GetItemsByServerIds(m_getExistingIdsSlot, m_folderId,
-                                             kind, m_existingIdsPage);
-        if (err != MojErrNone) {
-            MojLogError(s_log, "GetItemsByServerIds failed to issue request: %d", (int)err);
-            m_existingIdsResolved = true;  // fall through to plain put; dedup skipped
-        } else {
-            return;  // resume in GetExistingIdsResponse()
-        }
-    }
-
+    // Resolve the collection's container BEFORE dedup. Two reasons: every task/event
+    // upsert must carry its taskListId/calendarId (a missing one hides the item from
+    // the Tasks/Calendar app), and the Tasks dedup is scoped by taskListId — which
+    // we only know after the task list is resolved.
+    //
     // Tasks (com.palm.task:1) carry a required taskListId. Resolve the account's
-    // single EAS task list once (find, else create) before the first store; the
-    // response handlers re-enter SaveItemsToDatabase() with m_taskListId set.
+    // single EAS task list once (find, else create); the response handlers re-enter
+    // SaveItemsToDatabase() with m_taskListId set.
     if (m_collectionClass == "Tasks" && haveUpserts && !m_taskListResolved) {
         MojErr err = db->GetTaskList(m_getTaskListSlot, GetClient().GetAccountId());
         if (err != MojErrNone) {
@@ -1244,6 +1235,56 @@ void SyncCommand::SaveItemsToDatabase()
             m_taskListResolved = true;  // give up resolving; store will log any failure
         } else {
             return;  // resume in GetTaskListResponse()
+        }
+    }
+
+    // Calendar events need a calendarId pointing at a com.palm.calendar record.
+    // Resolve the account's single EAS calendar once (find, else create); the
+    // response handlers re-enter SaveItemsToDatabase() with m_calendarId set.
+    if (m_collectionClass == "Calendar" && haveUpserts && !m_calendarResolved) {
+        if (GetClient().HasCachedCalendarId()) {
+            // Another window already resolved it this session — reuse, no DB round
+            // trip and no chance of creating a second calendar.
+            m_calendarId = GetClient().CachedCalendarId();
+            m_calendarResolved = true;
+        } else {
+            MojErr err = db->GetCalendar(m_getCalendarSlot, GetClient().GetAccountId());
+            if (err != MojErrNone) {
+                MojLogError(s_log, "GetCalendar failed to issue request: %d", (int)err);
+                m_calendarResolved = true;  // give up resolving; events still store
+            } else {
+                return;  // resume in GetCalendarResponse()
+            }
+        }
+    }
+
+    // Dedup: before the first store, map this collection's existing serverId -> _id
+    // so a re-synced Add or a server <Change> updates the existing row (merge)
+    // instead of inserting a duplicate (blind put). Without this, routine pushes and
+    // any re-prime multiply every item. Scope is kind-specific: Tasks must use their
+    // taskListId (com.palm.task:1 indexes neither folderId nor serverId), everything
+    // else uses folderId. Resolved once; GetExistingIdsResponse pages through the
+    // collection (db8 caps a find at 500) filling m_existingIds, then re-enters here.
+    if (haveUpserts && kind != NULL && !m_existingIdsResolved) {
+        const MojChar* scopeProp = _T("folderId");
+        MojObject scopeValue = m_folderId;
+        if (m_collectionClass == "Tasks") {
+            scopeProp = _T("taskListId");
+            scopeValue = m_taskListId;
+        }
+        if (scopeValue.undefined()) {
+            // No scope (e.g. the task list never resolved) — skip dedup rather than
+            // run an unscoped query that would match the whole kind.
+            m_existingIdsResolved = true;
+        } else {
+            MojErr err = db->GetItemsByServerIds(m_getExistingIdsSlot, scopeProp,
+                                                 scopeValue, kind, m_existingIdsPage);
+            if (err != MojErrNone) {
+                MojLogError(s_log, "GetItemsByServerIds failed to issue request: %d", (int)err);
+                m_existingIdsResolved = true;  // fall through to plain put; dedup skipped
+            } else {
+                return;  // resume in GetExistingIdsResponse()
+            }
         }
     }
 
@@ -1257,6 +1298,13 @@ void SyncCommand::SaveItemsToDatabase()
     if (m_collectionClass == "Tasks" && !m_taskListId.undefined()) {
         for (size_t i = 0; i < upserts.size(); ++i) {
             upserts[i].put("taskListId", m_taskListId);
+        }
+    }
+    // Stamp the resolved calendar onto every event, or the Calendar app has no
+    // calendar to show it under and the event stays invisible.
+    if (m_collectionClass == "Calendar" && !m_calendarId.undefined()) {
+        for (size_t i = 0; i < upserts.size(); ++i) {
+            upserts[i].put("calendarId", m_calendarId);
         }
     }
     // Split the batch by whether the serverId already exists in this folder
@@ -1423,6 +1471,76 @@ MojErr SyncCommand::CreateTaskListResponse(MojObject& response, MojErr errCode)
     return MojErrNone;
 }
 
+// Find query on the account's EAS calendar. If one exists, cache its _id and
+// resume the store; otherwise create one (CreateCalendarResponse resumes).
+MojErr SyncCommand::GetCalendarResponse(MojObject& response, MojErr errCode)
+{
+    if (errCode != MojErrNone) {
+        MojLogError(s_log, "GetCalendar failed: %d", (int)errCode);
+        m_calendarResolved = true;  // store anyway; events just won't be visible
+        SaveItemsToDatabase();
+        return MojErrNone;
+    }
+
+    MojObject results;
+    MojObject first;
+    if (response.get("results", results) && results.at(0, first)) {
+        MojObject id;
+        if (first.get("_id", id)) {
+            m_calendarId = id;
+            GetClient().SetCachedCalendarId(id);
+        }
+        m_calendarResolved = true;
+        MojLogInfo(s_log, "Using existing EAS calendar for Calendar sync");
+        SaveItemsToDatabase();
+        return MojErrNone;
+    }
+
+    // No calendar yet — create one for this account.
+    DatabaseInterface* db = GetClient().GetDatabaseInterface().get();
+    if (!db) {
+        m_calendarResolved = true;
+        return MojErrNone;
+    }
+
+    MojObject calendar;
+    calendar.putString("_kind", "com.palm.calendar.eas:1");
+    calendar.putString("name", "Exchange");
+    calendar.put("accountId", GetClient().GetAccountId());
+
+    std::vector<MojObject> items;
+    items.push_back(calendar);
+    MojErr err = db->PutItems(m_createCalendarSlot, items);
+    if (err != MojErrNone) {
+        MojLogError(s_log, "Create calendar failed to issue request: %d", (int)err);
+        m_calendarResolved = true;
+        SaveItemsToDatabase();
+    }
+    return MojErrNone;
+}
+
+MojErr SyncCommand::CreateCalendarResponse(MojObject& response, MojErr errCode)
+{
+    if (errCode != MojErrNone) {
+        MojLogError(s_log, "Create calendar failed: %d", (int)errCode);
+    } else {
+        // db8 put returns results[].id (not _id).
+        MojObject results;
+        MojObject first;
+        if (response.get("results", results) && results.at(0, first)) {
+            MojObject id;
+            if (first.get("id", id)) {
+                m_calendarId = id;
+                GetClient().SetCachedCalendarId(id);
+                MojLogInfo(s_log, "Created EAS calendar for Calendar sync");
+            }
+        }
+    }
+    m_calendarResolved = true;
+    SaveItemsToDatabase();
+    return MojErrNone;
+}
+
 // Dedup lookup result: map each existing record's serverId -> _id (accumulating
 // across pages, since db8 caps a find at 500 rows), then re-enter the store so
 // matching upserts are merged in place instead of duplicated.
@@ -1450,13 +1568,20 @@ MojErr SyncCommand::GetExistingIdsResponse(MojObject& response, MojErr errCode)
         }
     }
 
-    // More than one page of folder items? Fetch the next before deciding anything,
-    // or a re-synced item beyond row 500 would be treated as new and duplicated.
+    // More than one page of items? Fetch the next before deciding anything, or a
+    // re-synced item beyond row 500 would be treated as new and duplicated. Use the
+    // same kind-aware scope as the initial query (taskListId for Tasks, else folderId).
     if (DatabaseAdapter::GetNextPage(response, m_existingIdsPage)) {
         DatabaseInterface* db = GetClient().GetDatabaseInterface().get();
         if (db) {
-            MojErr err = db->GetItemsByServerIds(m_getExistingIdsSlot, m_folderId,
-                                                 CollectionKind(), m_existingIdsPage);
+            const MojChar* scopeProp = _T("folderId");
+            MojObject scopeValue = m_folderId;
+            if (m_collectionClass == "Tasks") {
+                scopeProp = _T("taskListId");
+                scopeValue = m_taskListId;
+            }
+            MojErr err = db->GetItemsByServerIds(m_getExistingIdsSlot, scopeProp,
+                                                 scopeValue, CollectionKind(), m_existingIdsPage);
             if (err == MojErrNone) {
                 return MojErrNone;  // resume here with the next page
             }
@@ -1465,7 +1590,7 @@ MojErr SyncCommand::GetExistingIdsResponse(MojObject& response, MojErr errCode)
         // fall through and store with whatever we gathered
     }
 
-    MojLogInfo(s_log, "Dedup: %zu existing items mapped by serverId in this folder",
+    MojLogInfo(s_log, "Dedup: %zu existing items mapped by serverId in this collection",
                m_existingIds.size());
     m_existingIdsResolved = true;
     SaveItemsToDatabase();

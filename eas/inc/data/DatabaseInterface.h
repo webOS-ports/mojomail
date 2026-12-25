@@ -93,6 +93,12 @@ public:
     // EAS task list via this query (the kind indexes accountId).
     virtual MojErr GetTaskList(Signal::SlotRef slot, const MojObject& accountId);
 
+    // Calendar (kind com.palm.calendar.eas:1). EAS events (com.palm.calendarevent:1)
+    // need a calendarId pointing at a com.palm.calendar record, or the Calendar app
+    // shows neither a calendar nor its events; SyncCommand find-or-creates the
+    // account's single EAS calendar via this query (the kind indexes accountId).
+    virtual MojErr GetCalendar(Signal::SlotRef slot, const MojObject& accountId);
+
     // Items — emails/contacts/calendar events/tasks, kind already set on each
     // object by the relevant adapter (EasEmailAdapter etc.) before being passed in.
     virtual MojErr PutItems(Signal::SlotRef slot, const std::vector<MojObject>& items);
@@ -121,15 +127,17 @@ public:
                                           const std::vector<std::string>& serverIds,
                                           const MojChar* kindId);
 
-    // Dedup support: fetch {_id, serverId} for every record of kindId in a folder,
-    // one page at a time (db8 caps a find at 500 rows), so SyncCommand can map
-    // serverId->_id and route a re-synced Add/Change to MergeItems (update in place)
-    // instead of a blind PutItems create. Queried by folderId alone — the only
-    // single-prop clause the item kinds index; a {folderId, serverId} compound
-    // clause has no index and fails -3965. Caller pages with
-    // DatabaseAdapter::GetNextPage(response, page) until it returns false.
-    virtual MojErr GetItemsByServerIds(Signal::SlotRef slot, const MojObject& folderId,
-                                       const MojChar* kindId, const MojDbQuery::Page& page);
+    // Dedup support: fetch {_id, serverId} for every record of kindId in one
+    // collection, a page at a time (db8 caps a find at 500 rows), so SyncCommand
+    // can map serverId->_id and route a re-synced Add/Change to MergeItems (update
+    // in place) instead of a blind PutItems create. Scoped by a single indexed
+    // property: "folderId" for email/calendar/contacts (the kinds index it), but
+    // "taskListId" for com.palm.task:1, which indexes neither folderId nor serverId
+    // (querying either there fails -3965 and silently disables dedup). Caller pages
+    // with DatabaseAdapter::GetNextPage(response, page) until it returns false.
+    virtual MojErr GetItemsByServerIds(Signal::SlotRef slot, const MojChar* scopeProp,
+                                       const MojObject& scopeValue, const MojChar* kindId,
+                                       const MojDbQuery::Page& page);
 
     // Merge (update-in-place) a batch of objects that each already carry an _id.
     // Unlike PutItems (create), merge preserves db fields not present in the object,

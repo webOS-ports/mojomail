@@ -104,6 +104,17 @@ MojErr DatabaseInterface::GetTaskList(Signal::SlotRef slot, const MojObject& acc
     return m_dbClient.find(slot, query);
 }
 
+MojErr DatabaseInterface::GetCalendar(Signal::SlotRef slot, const MojObject& accountId)
+{
+    MojDbQuery query;
+    MojErr err = query.from("com.palm.calendar.eas:1");
+    MojErrCheck(err);
+    err = query.where("accountId", MojDbQuery::OpEq, accountId);
+    MojErrCheck(err);
+
+    return m_dbClient.find(slot, query);
+}
+
 MojErr DatabaseInterface::DeleteByAccountId(Signal::SlotRef slot, const MojChar* kindId,
                                             const MojObject& accountId)
 {
@@ -235,18 +246,20 @@ MojErr DatabaseInterface::DeleteItemsByServerIds(Signal::SlotRef slot, const Moj
     return m_dbClient.del(slot, query);
 }
 
-MojErr DatabaseInterface::GetItemsByServerIds(Signal::SlotRef slot, const MojObject& folderId,
-                                              const MojChar* kindId, const MojDbQuery::Page& page)
+MojErr DatabaseInterface::GetItemsByServerIds(Signal::SlotRef slot, const MojChar* scopeProp,
+                                              const MojObject& scopeValue, const MojChar* kindId,
+                                              const MojDbQuery::Page& page)
 {
-    // Query by folderId alone (a single-prop clause that every item kind indexes —
-    // the mail app lists by folder). A compound {folderId EQ + serverId IN[...]}
-    // clause has no matching index on com.palm.email.eas:1 and fails with -3965
-    // (MojErrDbNoIndexForQuery), which would silently disable dedup. The caller
-    // pages through the whole folder via DatabaseAdapter::GetNextPage().
+    // Query by a single indexed property (scopeProp): "folderId" for
+    // email/calendar/contacts, "taskListId" for tasks. A compound {scope EQ +
+    // serverId IN[...]} clause, or a serverId-only clause, has no matching index
+    // on these kinds and fails -3965 (MojErrDbNoIndexForQuery), which would
+    // silently disable dedup. The caller pages the whole collection via
+    // DatabaseAdapter::GetNextPage().
     MojDbQuery query;
     MojErr err = query.from(kindId);
     MojErrCheck(err);
-    err = query.where("folderId", MojDbQuery::OpEq, folderId);
+    err = query.where(scopeProp, MojDbQuery::OpEq, scopeValue);
     MojErrCheck(err);
 
     // Only need the mapping serverId -> _id to stamp existing ids onto upserts.
