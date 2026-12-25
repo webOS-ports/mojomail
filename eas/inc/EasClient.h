@@ -201,15 +201,16 @@ protected:
     // com.palm.service.accounts/readCredentials response (for SeedAccountWithCredentials)
     MojErr ReadCredentialsResponse(MojObject& response, MojErr errCode);
 
-    // GAL self-heal: ensure the account carries a REMOTECONTACTS capability
-    // provider so Global Address Lookup surfaces in the Compose UI (enyo's
-    // GalService only queries accounts whose capabilityProviders advertise
-    // REMOTECONTACTS). Older bridge accounts were created before the template
-    // gained that provider; this reads the account (getAccountInfo) and, if the
-    // capability is absent, adds it via modifyAccount. Idempotent, fire-and-forget,
-    // and independent of the sync state machine. mojomail-eas is in the template's
+    // PIM capability self-heal: ensure the account advertises the CALENDAR,
+    // CONTACTS and REMOTECONTACTS capability providers. The Calendar and Contacts
+    // apps only surface an account's calendars/contacts when its capabilityProviders
+    // list the matching capability, and enyo's GalService likewise needs
+    // REMOTECONTACTS for GAL in Compose. Accounts created before the template gained
+    // these providers lack them; this reads the account (getAccountInfo) and adds
+    // whichever are missing via modifyAccount. Idempotent, fire-and-forget, and
+    // independent of the sync state machine. mojomail-eas is in the template's
     // write/read permissions, so the Accounts service accepts the call.
-    void EnsureRemoteContactsCapability();
+    void EnsurePimCapabilities();
     MojErr GetAccountInfoResponse(MojObject& response, MojErr errCode);
     MojErr ModifyCapabilitiesResponse(MojObject& response, MojErr errCode);
 

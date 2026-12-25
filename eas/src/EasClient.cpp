@@ -656,9 +656,10 @@ void EasClient::SeedAccount(const boost::shared_ptr<EasAccount>& account)
     GetAccountFromDatabase();
 
     // Independently (does not touch the sync state machine): make sure this
-    // account advertises the REMOTECONTACTS capability so GAL lookups work in the
-    // Compose UI. No-ops if the capability is already present.
-    EnsureRemoteContactsCapability();
+    // account advertises the CALENDAR, CONTACTS and REMOTECONTACTS capabilities so
+    // the Calendar/Contacts apps surface its data and GAL works in Compose. No-ops
+    // if they are already present.
+    EnsurePimCapabilities();
 }
 
 void EasClient::SeedAccountWithCredentials(const boost::shared_ptr<EasAccount>& account)
@@ -725,7 +726,7 @@ MojErr EasClient::ReadCredentialsResponse(MojObject& response, MojErr errCode)
     return MojErrNone;
 }
 
-void EasClient::EnsureRemoteContactsCapability()
+void EasClient::EnsurePimCapabilities()
 {
     MojLogTrace(m_log);
 
@@ -741,7 +742,7 @@ void EasClient::EnsureRemoteContactsCapability()
     try {
         SendRequest(m_getAccountInfoSlot, "com.palm.service.accounts", "getAccountInfo", payload);
     } catch (const std::exception& e) {
-        MojLogWarning(m_log, "EnsureRemoteContactsCapability: getAccountInfo send failed: %s", e.what());
+        MojLogWarning(m_log, "EnsurePimCapabilities: getAccountInfo send failed: %s", e.what());
     }
 }
 
@@ -763,7 +764,18 @@ MojErr EasClient::GetAccountInfoResponse(MojObject& response, MojErr errCode)
         account = response;
     }
 
-    bool haveRemoteContacts = false;
+    // Capabilities we want present (besides MAIL, which the account always has).
+    // Each maps to a provider id "<templateId>.<suffix>" declared in the account
+    // template (com.palm.eas / com.palm.eas.bridge).
+    struct WantedCap { const char* capability; const char* suffix; };
+    static const WantedCap kWanted[] = {
+        { "CALENDAR",       "calendar" },
+        { "CONTACTS",       "contacts" },
+        { "REMOTECONTACTS", "remotecontacts" },
+    };
+    const size_t kWantedCount = sizeof(kWanted) / sizeof(kWanted[0]);
+    bool present[sizeof(kWanted) / sizeof(kWanted[0])] = { false };
+
     MojObject providers;
     MojObject newProviders(MojObject::TypeArray);
     if (account.get("capabilityProviders", providers)) {
@@ -771,9 +783,12 @@ MojErr EasClient::GetAccountInfoResponse(MojObject& response, MojErr errCode)
              it != providers.arrayEnd(); ++it) {
             MojString cap;
             bool found = false;
-            if (it->get("capability", cap, found) == MojErrNone && found &&
-                strcmp(cap.data(), "REMOTECONTACTS") == 0) {
-                haveRemoteContacts = true;
+            if (it->get("capability", cap, found) == MojErrNone && found) {
+                for (size_t i = 0; i < kWantedCount; ++i) {
+                    if (strcmp(cap.data(), kWanted[i].capability) == 0) {
+                        present[i] = true;
+                    }
+                }
             }
             MojString id;
             found = false;
@@ -787,25 +802,35 @@ MojErr EasClient::GetAccountInfoResponse(MojObject& response, MojErr errCode)
         }
     }
 
-    if (haveRemoteContacts) {
-        MojLogInfo(m_log, "GAL capability already present for account %s", m_accountIdString.c_str());
+    bool allPresent = true;
+    for (size_t i = 0; i < kWantedCount; ++i) {
+        if (!present[i]) { allPresent = false; }
+    }
+    if (allPresent) {
+        MojLogInfo(m_log, "PIM capabilities already present for account %s", m_accountIdString.c_str());
         return MojErrNone;
     }
 
-    // Derive the REMOTECONTACTS provider id from the templateId (both the
-    // com.palm.eas and com.palm.eas.bridge templates name it "<templateId>.remotecontacts").
+    // Derive each missing provider id from the templateId (both the com.palm.eas and
+    // com.palm.eas.bridge templates name providers "<templateId>.<suffix>").
     MojString templateId;
     bool found = false;
     account.get("templateId", templateId, found);
     if (!found || templateId.length() == 0) {
-        MojLogWarning(m_log, "getAccountInfo: no templateId; cannot add GAL capability");
+        MojLogWarning(m_log, "getAccountInfo: no templateId; cannot add PIM capabilities");
         return MojErrNone;
     }
-    std::string rcId = std::string(templateId.data()) + ".remotecontacts";
 
-    MojObject rcProvider;
-    rcProvider.putString("id", rcId.c_str());
-    newProviders.push(rcProvider);
+    std::string added;
+    for (size_t i = 0; i < kWantedCount; ++i) {
+        if (present[i]) { continue; }
+        std::string pid = std::string(templateId.data()) + "." + kWanted[i].suffix;
+        MojObject p;
+        p.putString("id", pid.c_str());
+        newProviders.push(p);
+        if (!added.empty()) { added += ", "; }
+        added += kWanted[i].capability;
+    }
 
     MojObject object;
     object.put("capabilityProviders", newProviders);
@@ -813,12 +838,12 @@ MojErr EasClient::GetAccountInfoResponse(MojObject& response, MojErr errCode)
     payload.put("accountId", m_accountId);
     payload.put("object", object);
 
-    MojLogInfo(m_log, "Adding REMOTECONTACTS capability (%s) to account %s so GAL appears in Compose",
-               rcId.c_str(), m_accountIdString.c_str());
+    MojLogInfo(m_log, "Adding PIM capabilities [%s] to account %s so Calendar/Contacts/GAL surface it",
+               added.c_str(), m_accountIdString.c_str());
     try {
         SendRequest(m_modifyCapsSlot, "com.palm.service.accounts", "modifyAccount", payload);
     } catch (const std::exception& e) {
-        MojLogWarning(m_log, "EnsureRemoteContactsCapability: modifyAccount send failed: %s", e.what());
+        MojLogWarning(m_log, "EnsurePimCapabilities: modifyAccount send failed: %s", e.what());
     }
     return MojErrNone;
 }
@@ -830,10 +855,10 @@ MojErr EasClient::ModifyCapabilitiesResponse(MojObject& response, MojErr errCode
     if (errCode != MojErrNone) {
         MojString err;
         response.stringValue(err);
-        MojLogWarning(m_log, "modifyAccount (add REMOTECONTACTS) failed: %d (%s)",
+        MojLogWarning(m_log, "modifyAccount (add PIM capabilities) failed: %d (%s)",
                       (int)errCode, err.data());
     } else {
-        MojLogInfo(m_log, "REMOTECONTACTS capability added for account %s; GAL now available in Compose",
+        MojLogInfo(m_log, "PIM capabilities added for account %s; Calendar/Contacts/GAL now surface it",
                    m_accountIdString.c_str());
     }
     return MojErrNone;
