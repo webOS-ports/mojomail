@@ -26,6 +26,7 @@
 #include "data/EasContactAdapter.h"
 #include "data/EasTaskAdapter.h"
 #include "data/DatabaseInterface.h"
+#include "data/DatabaseAdapter.h"   // email-common: GetNextPage() db8 paging helper
 
 #include <cstdio>
 #include <cstring>
@@ -847,11 +848,14 @@ SyncCommand::SyncCommand(EasClient& client, const MojObject& folderId)
     , m_status(0)
     , m_moreAvailable(false)
     , m_taskListResolved(false)
+    , m_existingIdsResolved(false)
     , m_putItemsSlot(this, &SyncCommand::PutItemsResponse)
+    , m_mergeItemsSlot(this, &SyncCommand::PutItemsResponse)
     , m_deleteItemsSlot(this, &SyncCommand::DeleteItemsResponse)
     , m_getTaskListSlot(this, &SyncCommand::GetTaskListResponse)
     , m_createTaskListSlot(this, &SyncCommand::CreateTaskListResponse)
     , m_updateFolderSyncKeySlot(this, &SyncCommand::UpdateFolderSyncKeyResponse)
+    , m_getExistingIdsSlot(this, &SyncCommand::GetExistingIdsResponse)
 {
     // (slots declared last in the header, initialized last here too — matches
     // declaration order, avoids a -Wreorder warning)
@@ -1172,6 +1176,37 @@ void SyncCommand::ProcessSyncResponse()
     Complete();
 }
 
+SyncCommand::FilterType SyncCommand::FilterTypeForDays(int days)
+{
+    // days == 0 is the "All / forever" option (AccountPreferences.LOOKBACK_FOREVER),
+    // not zero days. Otherwise snap to the nearest EAS window at or above the
+    // requested days so the user never sees less mail than they asked for.
+    if (days <= 0)  return Filter_All;
+    if (days <= 1)  return Filter_1Day;
+    if (days <= 3)  return Filter_3Days;
+    if (days <= 7)  return Filter_1Week;
+    if (days <= 14) return Filter_2Weeks;
+    if (days <= 31) return Filter_1Month;
+    if (days <= 93) return Filter_3Months;
+    return Filter_6Months;
+}
+
+const MojChar* SyncCommand::CollectionKind() const
+{
+    if (m_collectionClass == "Email") {
+        return "com.palm.email.eas:1";
+    } else if (m_collectionClass == "Calendar") {
+        // Must match the subkind BuildDbObject writes (EasEventAdapter), whose
+        // EventByServer index is [folderId, serverId] — the dedup/delete keys.
+        return "com.palm.calendarevent.eas:1";
+    } else if (m_collectionClass == "Contacts") {
+        return "com.palm.contact.eas:1";
+    } else if (m_collectionClass == "Tasks") {
+        return "com.palm.task:1";
+    }
+    return NULL;  // unmapped class (e.g. Notes) — not stored / not deduped
+}
+
 void SyncCommand::SaveItemsToDatabase()
 {
     DatabaseInterface* db = GetClient().GetDatabaseInterface().get();
@@ -1180,6 +1215,24 @@ void SyncCommand::SaveItemsToDatabase()
     }
 
     const bool haveUpserts = !m_serverAdds.empty() || !m_serverChanges.empty();
+    const MojChar* kind = CollectionKind();
+
+    // Dedup: before the first store, map this folder's existing serverId -> _id so a
+    // re-synced Add or a server <Change> updates the existing row (merge) instead of
+    // inserting a duplicate (blind put). Without this, routine pushes and any
+    // re-prime multiply every message. Resolved once; GetExistingIdsResponse pages
+    // through the folder (db8 caps a find at 500) filling m_existingIds, then
+    // re-enters here.
+    if (haveUpserts && kind != NULL && !m_existingIdsResolved) {
+        MojErr err = db->GetItemsByServerIds(m_getExistingIdsSlot, m_folderId,
+                                             kind, m_existingIdsPage);
+        if (err != MojErrNone) {
+            MojLogError(s_log, "GetItemsByServerIds failed to issue request: %d", (int)err);
+            m_existingIdsResolved = true;  // fall through to plain put; dedup skipped
+        } else {
+            return;  // resume in GetExistingIdsResponse()
+        }
+    }
 
     // Tasks (com.palm.task:1) carry a required taskListId. Resolve the account's
     // single EAS task list once (find, else create) before the first store; the
@@ -1206,10 +1259,39 @@ void SyncCommand::SaveItemsToDatabase()
             upserts[i].put("taskListId", m_taskListId);
         }
     }
-    if (!upserts.empty()) {
-        MojErr err = db->PutItems(m_putItemsSlot, upserts);
+    // Split the batch by whether the serverId already exists in this folder
+    // (m_existingIds, resolved above): existing -> merge (update in place, which
+    // preserves db fields a partial <Change> omits, e.g. body/subject on a
+    // read-flag flip); new -> put (create). This is what stops a re-synced Add or
+    // a server <Change> from inserting a duplicate row. An unmapped class has no
+    // dedup map, so everything falls through to a plain create as before.
+    std::vector<MojObject> creates;
+    std::vector<MojObject> merges;
+    creates.reserve(upserts.size());
+    for (size_t i = 0; i < upserts.size(); ++i) {
+        MojString serverId;
+        bool found = false;
+        if (upserts[i].get("serverId", serverId, found) == MojErrNone && found) {
+            std::map<std::string, MojObject>::const_iterator it =
+                m_existingIds.find(std::string(serverId.data()));
+            if (it != m_existingIds.end()) {
+                upserts[i].put("_id", it->second);
+                merges.push_back(upserts[i]);
+                continue;
+            }
+        }
+        creates.push_back(upserts[i]);
+    }
+    if (!creates.empty()) {
+        MojErr err = db->PutItems(m_putItemsSlot, creates);
         if (err != MojErrNone) {
             MojLogError(s_log, "PutItems failed to issue request: %d", (int)err);
+        }
+    }
+    if (!merges.empty()) {
+        MojErr err = db->MergeItems(m_mergeItemsSlot, merges);
+        if (err != MojErrNone) {
+            MojLogError(s_log, "MergeItems failed to issue request: %d", (int)err);
         }
     }
 
@@ -1217,19 +1299,6 @@ void SyncCommand::SaveItemsToDatabase()
         // Delete against the kind matching this collection class (see
         // BuildDbObject()). An unmapped class (e.g. Notes) has no kind, so its
         // deletes are skipped rather than run against the wrong kind.
-        const char* kind = NULL;
-        if (m_collectionClass == "Email") {
-            kind = "com.palm.email.eas:1";
-        } else if (m_collectionClass == "Calendar") {
-            // Must match the subkind BuildDbObject writes (EasEventAdapter), whose
-            // EventByServer index is [folderId, serverId] — the delete query's keys.
-            kind = "com.palm.calendarevent.eas:1";
-        } else if (m_collectionClass == "Contacts") {
-            kind = "com.palm.contact.eas:1";
-        } else if (m_collectionClass == "Tasks") {
-            kind = "com.palm.task:1";
-        }
-
         if (kind) {
             MojErr err = db->DeleteItemsByServerIds(m_deleteItemsSlot, m_folderId,
                                                     m_serverDeletes, kind);
@@ -1350,6 +1419,55 @@ MojErr SyncCommand::CreateTaskListResponse(MojObject& response, MojErr errCode)
         }
     }
     m_taskListResolved = true;
+    SaveItemsToDatabase();
+    return MojErrNone;
+}
+
+// Dedup lookup result: map each existing record's serverId -> _id (accumulating
+// across pages, since db8 caps a find at 500 rows), then re-enter the store so
+// matching upserts are merged in place instead of duplicated.
+MojErr SyncCommand::GetExistingIdsResponse(MojObject& response, MojErr errCode)
+{
+    if (errCode != MojErrNone) {
+        // Non-fatal: without the map every item is created (pre-fix behaviour).
+        MojLogError(s_log, "GetItemsByServerIds failed: %d", (int)errCode);
+        m_existingIdsResolved = true;
+        SaveItemsToDatabase();
+        return MojErrNone;
+    }
+
+    MojObject results;
+    if (response.get("results", results)) {
+        MojObject::ConstArrayIterator it = results.arrayBegin();
+        for (; it != results.arrayEnd(); ++it) {
+            MojObject id;
+            MojString serverId;
+            bool haveSid = false;
+            if (it->get("_id", id) &&
+                it->get("serverId", serverId, haveSid) == MojErrNone && haveSid) {
+                m_existingIds[std::string(serverId.data())] = id;
+            }
+        }
+    }
+
+    // More than one page of folder items? Fetch the next before deciding anything,
+    // or a re-synced item beyond row 500 would be treated as new and duplicated.
+    if (DatabaseAdapter::GetNextPage(response, m_existingIdsPage)) {
+        DatabaseInterface* db = GetClient().GetDatabaseInterface().get();
+        if (db) {
+            MojErr err = db->GetItemsByServerIds(m_getExistingIdsSlot, m_folderId,
+                                                 CollectionKind(), m_existingIdsPage);
+            if (err == MojErrNone) {
+                return MojErrNone;  // resume here with the next page
+            }
+            MojLogError(s_log, "GetItemsByServerIds (next page) failed: %d", (int)err);
+        }
+        // fall through and store with whatever we gathered
+    }
+
+    MojLogInfo(s_log, "Dedup: %zu existing items mapped by serverId in this folder",
+               m_existingIds.size());
+    m_existingIdsResolved = true;
     SaveItemsToDatabase();
     return MojErrNone;
 }

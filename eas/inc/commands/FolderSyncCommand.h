@@ -23,6 +23,8 @@
 #include "data/EasFolder.h"
 #include "db/MojDbClient.h"
 #include <vector>
+#include <string>
+#include <map>
 
 /**
  * FolderSyncCommand - Synchronize folder hierarchy
@@ -55,15 +57,25 @@ private:
     MojErr SaveFoldersResponse(MojObject& response, MojErr errCode);
     MojErr DeleteFoldersResponse(MojObject& response, MojErr errCode);
 
+    // Dedup: before saving, look up this account's existing folders by serverId so a
+    // re-prime (FolderSync from syncKey 0 / after a Status-12 reset) stamps the
+    // existing _id onto each re-added folder and updates in place, instead of blind-
+    // creating a second row for every folder. GetFoldersResponse fills
+    // m_existingFolderIds and re-enters SaveFoldersToDatabase.
+    MojErr GetFoldersResponse(MojObject& response, MojErr errCode);
+
     std::string                 m_syncKey;
     std::vector<EasFolder>      m_addedFolders;
     std::vector<std::string>    m_deletedFolders;
     std::vector<EasFolder>      m_updatedFolders;
     int                         m_status;
     bool                        m_deferNotify;  // wait for save response before notifying client
+    bool                        m_existingFolderIdsResolved;
+    std::map<std::string, MojObject>  m_existingFolderIds;  // serverId -> _id
 
     MojDbClient::Signal::Slot<FolderSyncCommand>  m_saveFoldersSlot;
     MojDbClient::Signal::Slot<FolderSyncCommand>  m_deleteFoldersSlot;
+    MojDbClient::Signal::Slot<FolderSyncCommand>  m_getFoldersSlot;
 };
 
 #endif /* FOLDERSYNCCOMMAND_H_ */

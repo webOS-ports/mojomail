@@ -20,6 +20,7 @@
 #define DATABASEINTERFACE_H
 
 #include "db/MojDbServiceClient.h"
+#include "db/MojDbQuery.h"
 #include "core/MojObject.h"
 #include <string>
 #include <vector>
@@ -119,6 +120,21 @@ public:
     virtual MojErr DeleteItemsByServerIds(Signal::SlotRef slot, const MojObject& folderId,
                                           const std::vector<std::string>& serverIds,
                                           const MojChar* kindId);
+
+    // Dedup support: fetch {_id, serverId} for every record of kindId in a folder,
+    // one page at a time (db8 caps a find at 500 rows), so SyncCommand can map
+    // serverId->_id and route a re-synced Add/Change to MergeItems (update in place)
+    // instead of a blind PutItems create. Queried by folderId alone — the only
+    // single-prop clause the item kinds index; a {folderId, serverId} compound
+    // clause has no index and fails -3965. Caller pages with
+    // DatabaseAdapter::GetNextPage(response, page) until it returns false.
+    virtual MojErr GetItemsByServerIds(Signal::SlotRef slot, const MojObject& folderId,
+                                       const MojChar* kindId, const MojDbQuery::Page& page);
+
+    // Merge (update-in-place) a batch of objects that each already carry an _id.
+    // Unlike PutItems (create), merge preserves db fields not present in the object,
+    // so a partial server <Change> (e.g. read-flag only) doesn't wipe body/subject.
+    virtual MojErr MergeItems(Signal::SlotRef slot, const std::vector<MojObject>& items);
 
 protected:
     MojDbServiceClient& m_dbClient;

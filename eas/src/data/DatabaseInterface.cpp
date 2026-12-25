@@ -234,3 +234,37 @@ MojErr DatabaseInterface::DeleteItemsByServerIds(Signal::SlotRef slot, const Moj
 
     return m_dbClient.del(slot, query);
 }
+
+MojErr DatabaseInterface::GetItemsByServerIds(Signal::SlotRef slot, const MojObject& folderId,
+                                              const MojChar* kindId, const MojDbQuery::Page& page)
+{
+    // Query by folderId alone (a single-prop clause that every item kind indexes —
+    // the mail app lists by folder). A compound {folderId EQ + serverId IN[...]}
+    // clause has no matching index on com.palm.email.eas:1 and fails with -3965
+    // (MojErrDbNoIndexForQuery), which would silently disable dedup. The caller
+    // pages through the whole folder via DatabaseAdapter::GetNextPage().
+    MojDbQuery query;
+    MojErr err = query.from(kindId);
+    MojErrCheck(err);
+    err = query.where("folderId", MojDbQuery::OpEq, folderId);
+    MojErrCheck(err);
+
+    // Only need the mapping serverId -> _id to stamp existing ids onto upserts.
+    err = query.select("_id");
+    MojErrCheck(err);
+    err = query.select("serverId");
+    MojErrCheck(err);
+
+    query.limit(500);   // db8's max page size; GetNextPage walks the rest
+    query.page(page);
+
+    return m_dbClient.find(slot, query);
+}
+
+MojErr DatabaseInterface::MergeItems(Signal::SlotRef slot, const std::vector<MojObject>& items)
+{
+    if (items.empty()) {
+        return MojErrNone;
+    }
+    return m_dbClient.merge(slot, items.data(), items.data() + items.size());
+}

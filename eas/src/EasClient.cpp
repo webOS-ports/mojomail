@@ -299,6 +299,9 @@ void EasClient::SyncFolder(const MojObject& folderId)
             cmd->SetFolderServerId(m_folders[i].GetServerId());
             cmd->SetCollectionClass(m_folders[i].GetCollectionClass());
             cmd->SetSyncKey(m_folders[i].GetSyncKey());
+            if (m_account) {
+                cmd->SetFilterType(SyncCommand::FilterTypeForDays(m_account->GetSyncWindow()));
+            }
             QueueCommand(cmd);
             return;
         }
@@ -965,6 +968,15 @@ void EasClient::QueueSyncCommands()
         cmd->SetFolderServerId(folder.GetServerId());
         cmd->SetCollectionClass(folder.GetCollectionClass());
         cmd->SetSyncKey(folder.GetSyncKey());
+        // Apply the account's "Show Email" window preference (syncWindowDays) to the
+        // sync filter instead of leaving it at the hardcoded 3-day default. The
+        // per-class legality clamp in SyncCommand::GenerateOptions() still protects
+        // Calendar/Tasks/Contacts, so a wide email window won't break those.
+        if (m_account) {
+            MojLogInfo(m_log, "QueueSync %s: applying syncWindowDays=%d",
+                       folder.GetCollectionClass().c_str(), m_account->GetSyncWindow());
+            cmd->SetFilterType(SyncCommand::FilterTypeForDays(m_account->GetSyncWindow()));
+        }
         QueueCommand(cmd);
     }
 }
@@ -1055,7 +1067,21 @@ void EasClient::FolderSyncSuccess(const std::string& syncKey,
     for (size_t i = 0; i < folders.size(); ++i) {
         MojLogInfo(m_log, "  Folder: %s (%s)", folders[i].GetDisplayName().c_str(),
                    folders[i].GetServerId().c_str());
-        m_folders.push_back(folders[i]);
+        // Update-or-append by serverId. A re-prime (FolderSync from 0) re-reports
+        // every folder; a blind push_back would double the in-memory working set and
+        // make QueueSyncCommands() sync each folder twice. Replace an existing entry
+        // in place (keeps the set unique) instead.
+        bool replaced = false;
+        for (size_t j = 0; j < m_folders.size(); ++j) {
+            if (m_folders[j].GetServerId() == folders[i].GetServerId()) {
+                m_folders[j] = folders[i];
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            m_folders.push_back(folders[i]);
+        }
     }
 
     // Resolve the EAS default folders to the mail account's special-folder
@@ -1148,6 +1174,12 @@ void EasClient::SyncComplete(const std::string& folderId,
         cmd->SetFolderServerId(folder->GetServerId());
         cmd->SetCollectionClass(folder->GetCollectionClass());
         cmd->SetSyncKey(newSyncKey);
+        // Keep the same window filter across every window of this collection. A
+        // continuation that dropped back to the default FilterType would send an
+        // inconsistent Options block mid-progression and trip a Sync protocol error.
+        if (m_account) {
+            cmd->SetFilterType(SyncCommand::FilterTypeForDays(m_account->GetSyncWindow()));
+        }
         QueueCommand(cmd);
     }
 }
