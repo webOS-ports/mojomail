@@ -44,9 +44,11 @@ void EasTaskAdapter::ParseFromEas(const MojObject& easData, MojObject& dbObj)
         dbObj.putString(SERVER_ID, serverId.data());
     }
 
-    // Subject/title
+    // Subject/title. The webOS Tasks app reads the title from "summary"; keep
+    // "subject" too for compatibility with anything that looks there.
     MojString subject;
     if (easData.get("subject", subject, found) == MojErrNone && found) {
+        dbObj.putString("summary", subject.data());
         dbObj.putString("subject", subject.data());
     }
 
@@ -196,25 +198,44 @@ MojInt64 EasTaskAdapter::ParseEasDate(const std::string& dateStr)
     struct tm tm = {};
     int msec = 0;
 
-    int parsed = sscanf(dateStr.c_str(), "%d-%d-%dT%d:%d:%d.%dZ",
+    // EAS dates are compact/basic ISO 8601 with no separators, yyyyMMddTHHmmss[.fff]Z
+    // (per [MS-ASTASK]/[MS-ASCAL]); the width-limited conversions stop the fields
+    // running together. Extended ISO and date-only stay as fallbacks.
+    int parsed = sscanf(dateStr.c_str(), "%4d%2d%2dT%2d%2d%2d.%dZ",
                         &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
                         &tm.tm_hour, &tm.tm_min, &tm.tm_sec, &msec);
-
     if (parsed < 6) {
+        msec = 0;
+        parsed = sscanf(dateStr.c_str(), "%4d%2d%2dT%2d%2d%2dZ",
+                        &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
+                        &tm.tm_hour, &tm.tm_min, &tm.tm_sec);
+    }
+    if (parsed < 6) {
+        msec = 0;
+        parsed = sscanf(dateStr.c_str(), "%d-%d-%dT%d:%d:%d.%dZ",
+                        &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
+                        &tm.tm_hour, &tm.tm_min, &tm.tm_sec, &msec);
+    }
+    if (parsed < 6) {
+        msec = 0;
         parsed = sscanf(dateStr.c_str(), "%d-%d-%dT%d:%d:%dZ",
                         &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
                         &tm.tm_hour, &tm.tm_min, &tm.tm_sec);
     }
 
-    // Also try date-only format
+    // Also try date-only forms (compact yyyyMMdd, then extended yyyy-MM-dd).
+    if (parsed < 3) {
+        parsed = sscanf(dateStr.c_str(), "%4d%2d%2d",
+                        &tm.tm_year, &tm.tm_mon, &tm.tm_mday);
+    }
     if (parsed < 3) {
         parsed = sscanf(dateStr.c_str(), "%d-%d-%d",
                         &tm.tm_year, &tm.tm_mon, &tm.tm_mday);
-        if (parsed == 3) {
-            tm.tm_hour = 0;
-            tm.tm_min = 0;
-            tm.tm_sec = 0;
-        }
+    }
+    if (parsed == 3) {
+        tm.tm_hour = 0;
+        tm.tm_min = 0;
+        tm.tm_sec = 0;
     }
 
     if (parsed >= 3) {
@@ -232,13 +253,16 @@ std::string EasTaskAdapter::FormatEasDate(MojInt64 timestamp)
     time_t secs = timestamp / 1000;
     int msec = timestamp % 1000;
 
+    (void)msec;  // EAS DateTime is whole-second.
+
     struct tm tm;
     gmtime_r(&secs, &tm);
 
+    // Compact/basic form Exchange expects, yyyyMMddTHHmmssZ.
     char buf[96];
-    snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+    snprintf(buf, sizeof(buf), "%04d%02d%02dT%02d%02d%02dZ",
              tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-             tm.tm_hour, tm.tm_min, tm.tm_sec, msec);
+             tm.tm_hour, tm.tm_min, tm.tm_sec);
 
     return buf;
 }

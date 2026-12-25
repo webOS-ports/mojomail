@@ -1507,6 +1507,12 @@ MojErr SyncCommand::GetCalendarResponse(MojObject& response, MojErr errCode)
     calendar.putString("_kind", "com.palm.calendar.eas:1");
     calendar.putString("name", "Exchange");
     calendar.put("accountId", GetClient().GetAccountId());
+    // The Calendar app only renders events from a calendar flagged visible, and
+    // expects a colour; without these the calendar (and all its events) stay hidden.
+    calendar.putBool("visible", true);
+    calendar.putString("color", "blue");
+    calendar.putBool("excludeFromAll", false);
+    calendar.putBool("isReadOnly", false);
 
     std::vector<MojObject> items;
     items.push_back(calendar);
