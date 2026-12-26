@@ -111,3 +111,55 @@ imap/src/commands/FetchPartCommand.cpp: comparison of integers of different sign
 # fixed for nobody; it should be removed or fixed together with a caller.
 imap/src/parser/Util.cpp: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
 imap/src/parser/Util.cpp: comparison of unsigned expression in '>= 0' is always true [-Wtype-limits]
+
+# ---------------------------------------------------------------------------
+# eas (mojomail-eas): all of these predate the service being added to the
+# warning gate (COMPONENTS gained "eas"); none is touched by the slot-leak fix
+# this harness change is built around. Each is the same class already accepted
+# for common/imap/pop/smtp above, with the same reason, so they are listed here
+# rather than churned through the eas service in an unrelated change. gcc and
+# clang word several of them differently; both forms are listed.
+
+# bus dispatcher casts a member pointer taking MojObject& to db8's const
+# MojObject& CategoryHandler::Callback type, the db8 idiom (see the imap/pop/smtp
+# entries above); works on every ABI LuneOS targets
+eas/src/EasBusDispatcher.cpp: cast between incompatible pointer to member types from 'MojErr (EasBusDispatcher::*)(MojServiceMessage*, MojObject&)' to 'MojService::CategoryHandler::Callback' {aka 'MojErr (MojService::CategoryHandler::*)(MojServiceMessage*, const MojObject&)'} [-Wcast-function-type]
+eas/src/EasBusDispatcher.cpp: cast from 'MojErr (EasBusDispatcher::*)(MojServiceMessage *, MojObject &)' to 'Callback' (aka 'MojErr (CategoryHandler::*)(MojServiceMessage *, const MojObject &)') converts to incompatible function type [-Wcast-function-type-mismatch]
+
+# interface implementations, WBXML visitor callbacks and stubs that do not need
+# every argument
+eas/inc/commands/EasCommand.h: unused parameter 'encoder' [-Wunused-parameter]
+eas/inc/commands/EasCommand.h: unused parameter 'parser' [-Wunused-parameter]
+eas/src/EasBusDispatcher.cpp: unused parameter 'payload' [-Wunused-parameter]
+eas/src/commands/FolderSyncCommand.cpp: unused parameter 'parser' [-Wunused-parameter]
+eas/src/commands/SyncCommand.cpp: unused parameter 'response' [-Wunused-parameter]
+eas/src/wbxml/WbxmlEncoder.cpp: unused parameter 'tag' [-Wunused-parameter]
+
+# MojErr / status kept from calls whose failure is logged or ignored on purpose
+eas/src/data/EasEmailAdapter.cpp: variable 'err' set but not used [-Wunused-but-set-variable]
+eas/src/data/EasEmailAdapter.cpp: unused variable 'err' [-Wunused-variable]
+eas/src/data/EasEventAdapter.cpp: unused variable 'found' [-Wunused-variable]
+eas/src/data/EasPolicy.cpp: unused variable 'found' [-Wunused-variable]
+eas/src/EasBusDispatcher.cpp: unused variable 'haveCreds' [-Wunused-variable]
+
+# WBXML code-page token/attribute tables kept whole for reference; only some
+# entries are emitted/parsed today (clang flags the unreferenced ones)
+eas/src/wbxml/WbxmlEncoder.cpp: unused variable 'TAG_HAS_ATTRS' [-Wunused-const-variable]
+eas/src/wbxml/WbxmlParser.cpp: unused variable 'TOKEN_LITERAL' [-Wunused-const-variable]
+eas/src/wbxml/WbxmlParser.cpp: unused variable 'TOKEN_LITERAL_A' [-Wunused-const-variable]
+eas/src/wbxml/WbxmlParser.cpp: unused variable 'TOKEN_LITERAL_AC' [-Wunused-const-variable]
+eas/src/wbxml/WbxmlParser.cpp: unused variable 'TOKEN_LITERAL_C' [-Wunused-const-variable]
+
+# a protocol field count (int) compared against a container size (size_t); the
+# count is small and non-negative, as in imap's AutoDownloadCommand above
+eas/src/commands/EasCommand.cpp: comparison of integer expressions of different signedness: 'int' and 'long unsigned int' [-Wsign-compare]
+eas/src/commands/EasCommand.cpp: comparison of integer expressions of different signedness: 'int' and 'unsigned int' [-Wsign-compare]
+eas/src/commands/EasCommand.cpp: comparison of integers of different signs: 'int' and 'unsigned long' [-Wsign-compare]
+eas/src/commands/EasCommand.cpp: comparison of integers of different signs: 'int' and 'unsigned int' [-Wsign-compare]
+
+# AttachmentDownloadOp's init list orders a slot before a plain member; init
+# order follows the declaration order regardless, so the effect is nil
+eas/src/EasBusDispatcher.cpp: '{anonymous}::AttachmentDownloadOp::m_mergeSlot' will be initialized after [-Wreorder]
+eas/src/EasBusDispatcher.cpp:   'size_t {anonymous}::AttachmentDownloadOp::m_bytes' [-Wreorder]
+eas/src/EasBusDispatcher.cpp:   when initialized here [-Wreorder]
+eas/src/EasBusDispatcher.cpp: field 'm_mergeSlot' will be initialized after field 'm_bytes' [-Wreorder-ctor]

@@ -30,7 +30,7 @@ opts = ap.parse_args()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.abspath(os.path.join(HERE, "..", ".."))
-COMPONENTS = ("common", "imap", "pop", "smtp")
+COMPONENTS = ("common", "imap", "pop", "smtp", "eas")
 WARN = re.compile(r"^(?P<file>[^\s:]+):(?P<line>\d+):\d+: warning: (?P<msg>.*)$", re.M)
 # Flags only gcc knows; clang would warn about each, which is noise.
 GCC_ONLY = ("-fcanon-prefix-map", "-mthumb-interwork", "-fno-tree-vrp", "-fmacro-prefix-map",

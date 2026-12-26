@@ -23,9 +23,10 @@ opts = ap.parse_args()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.abspath(os.path.join(HERE, "..", ".."))
-COMPONENTS = ("common", "imap", "pop", "smtp")
+COMPONENTS = ("common", "imap", "pop", "smtp", "eas")
 BINARY = {"common": "test/email-common-tests", "imap": "test/mojomail-imap-tests",
-          "pop": "test/mojomail-pop-tests", "smtp": "test/mojomail-smtp-tests"}
+          "pop": "test/mojomail-pop-tests", "smtp": "test/mojomail-smtp-tests",
+          "eas": "test/mojomail-eas-tests"}
 
 AS = "common/src/activity/ActivitySet.cpp"
 CM = "common/src/client/CommandManager.cpp"
@@ -136,6 +137,13 @@ MUTANTS = [
     ("status-not-asked-again", "common/src/network/NetworkStatusMonitor.cpp",
      "\t\tm_statusSlot.cancel();\n\t\tm_statusRequested = false;", "\t\tm_statusSlot.cancel();",
      "NetworkStatusMonitorTest.FallsBackToTheActivity"),
+    # A failed EAS command must be released back to the CommandManager, or its
+    # active slot leaks forever and the client wedges in State_Syncing (searchGal
+    # and sendMail never dispatch). Deleting the Complete() call in Failure()
+    # re-introduces the leak.
+    ("eas-failure-does-not-complete", "eas/src/commands/EasCommand.cpp",
+     "    Complete();\n}", "}",
+     "EasCommandFailureTest"),
 ]
 
 TREE = os.path.join(opts.work, "src")

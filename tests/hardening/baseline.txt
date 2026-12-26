@@ -870,3 +870,171 @@ flawfinder: pop/src/commands/PopProtocolCommand.cpp:131:  [1] (buffer) strlen:
 flawfinder: pop/src/commands/PopProtocolCommand.cpp:134:  [1] (buffer) strlen:
 flawfinder: smtp/src/commands/AuthYahooCommand.cpp:83:  [1] (buffer) strlen:
 flawfinder: smtp/src/commands/AuthYahooCommand.cpp:84:  [1] (buffer) strlen:
+
+# ===========================================================================
+# eas (mojomail-eas): findings from the service being added to the static-
+# analysis gate (SOURCES gained eas/src, SRC_RE gained eas). All predate this
+# change and none is touched by the slot-leak fix; each is a known-benign class
+# or the same false positive already accepted for common/imap/pop/smtp above.
+# ===========================================================================
+
+# gcc's analyzer does not model libstdc++'s std::string/std::vector: it treats a
+# returned string or a zero-length vector's storage as unknown/NULL and flags the
+# use, the same false positive already listed wholesale for common/imap/pop/smtp
+# above. WbxmlParser.cpp:167 is data[i] in a loop guarded by i<length, so the
+# length==0 (null storage) path the analyzer walks is never entered. valgrind
+# memcheck of the suites is clean.
+gcc-fanalyzer-O0: eas/inc/EasOAuth.h: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O0: eas/src/EasBusDispatcher.cpp: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O0: eas/src/EasOAuth.cpp: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O0: eas/src/commands/EasCommand.cpp: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O0: eas/src/commands/OptionsCommand.cpp: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O0: eas/src/commands/SendMailCommand.cpp: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O0: eas/src/data/EasContactAdapter.cpp: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O0: eas/src/data/EasEmailAdapter.cpp: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O0: eas/src/data/EasEventAdapter.cpp: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O0: eas/src/data/EasTaskAdapter.cpp: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O0: eas/src/wbxml/WbxmlParser.cpp: warning: dereference of NULL '0' [CWE-476] [-Wanalyzer-null-dereference]
+gcc-fanalyzer-O0: eas/src/wbxml/WbxmlParser.cpp: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O2: eas/inc/EasOAuth.h: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O2: eas/src/EasBusDispatcher.cpp: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O2: eas/src/EasOAuth.cpp: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O2: eas/src/commands/EasCommand.cpp: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O2: eas/src/commands/OptionsCommand.cpp: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O2: eas/src/commands/SendMailCommand.cpp: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O2: eas/src/data/EasContactAdapter.cpp: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O2: eas/src/data/EasEmailAdapter.cpp: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O2: eas/src/data/EasEventAdapter.cpp: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O2: eas/src/data/EasTaskAdapter.cpp: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+gcc-fanalyzer-O2: eas/src/wbxml/WbxmlParser.cpp: warning: dereference of NULL '0' [CWE-476] [-Wanalyzer-null-dereference]
+gcc-fanalyzer-O2: eas/src/wbxml/WbxmlParser.cpp: warning: use of uninitialized value '<unknown>' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+
+# dead stores: a value overwritten or never read before the next assignment; no effect
+clang-analyzer: eas/src/EasBusDispatcher.cpp: warning: Value stored to 'haveCreds' during its initialization is never read [deadcode.DeadStores]
+clang-analyzer: eas/src/data/EasContactAdapter.cpp: warning: Value stored to 'prefix' during its initialization is never read [deadcode.DeadStores]
+clang-analyzer: eas/src/data/EasEmailAdapter.cpp: warning: Value stored to 'err' is never read [deadcode.DeadStores]
+clang-tidy: eas/src/EasBusDispatcher.cpp: warning: Value stored to 'haveCreds' during its initialization is never read [clang-analyzer-deadcode.DeadStores]
+clang-tidy: eas/src/data/EasContactAdapter.cpp: warning: Value stored to 'prefix' during its initialization is never read [clang-analyzer-deadcode.DeadStores]
+clang-tidy: eas/src/data/EasEmailAdapter.cpp: warning: Value stored to 'err' is never read [clang-analyzer-deadcode.DeadStores]
+
+# SendMailCommand reads a locally-cached MIME file; a short read is handled by the
+# byte count it tracks, not by ferror/feof, so the stream-state checkers flag it.
+# Best-effort read of our own cache file; left as is
+clang-analyzer: eas/src/commands/SendMailCommand.cpp: warning: File position of the stream might be 'indeterminate' after a failed operation. Can cause undefined behavior [unix.Stream]
+clang-analyzer: eas/src/commands/SendMailCommand.cpp: warning: Read function called when stream is in EOF state. Function has no effect [unix.Stream]
+clang-tidy: eas/src/commands/SendMailCommand.cpp: warning: File position of the stream might be 'indeterminate' after a failed operation. Can cause undefined behavior [clang-analyzer-unix.Stream]
+clang-tidy: eas/src/commands/SendMailCommand.cpp: warning: Read function called when stream is in EOF state. Function has no effect [clang-analyzer-unix.Stream]
+
+# atoi/atof/sscanf on EAS protocol fields (WBXML/XML numeric strings the server
+# sent): an unparseable value yields 0, which the callers treat as absent/default.
+# flawfinder flags the same calls. The tolerance the rest of the port uses
+clang-tidy: eas/src/commands/DeleteEmailCommand.cpp: warning: 'atoi' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead [cert-err34-c]
+clang-tidy: eas/src/commands/FetchCommand.cpp: warning: 'atoi' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead [cert-err34-c]
+clang-tidy: eas/src/commands/FolderSyncCommand.cpp: warning: 'atoi' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead [cert-err34-c]
+clang-tidy: eas/src/commands/GalSearchCommand.cpp: warning: 'atoi' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead [cert-err34-c]
+clang-tidy: eas/src/commands/MeetingResponseCommand.cpp: warning: 'atoi' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead [cert-err34-c]
+clang-tidy: eas/src/commands/MoveEmailCommand.cpp: warning: 'atoi' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead [cert-err34-c]
+clang-tidy: eas/src/commands/OptionsCommand.cpp: warning: 'atof' used to convert a string to a floating-point value, but function will not report conversion errors; consider using 'strtod' instead [cert-err34-c]
+clang-tidy: eas/src/commands/PingCommand.cpp: warning: 'atoi' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead [cert-err34-c]
+clang-tidy: eas/src/commands/ProvisionCommand.cpp: warning: 'atoi' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead [cert-err34-c]
+clang-tidy: eas/src/commands/SendMailCommand.cpp: warning: 'atof' used to convert a string to a floating-point value, but function will not report conversion errors; consider using 'strtod' instead [cert-err34-c]
+clang-tidy: eas/src/commands/SendMailCommand.cpp: warning: 'atoi' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead [cert-err34-c]
+clang-tidy: eas/src/commands/SyncCommand.cpp: warning: 'atoi' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead [cert-err34-c]
+clang-tidy: eas/src/data/EasEmailAdapter.cpp: warning: 'sscanf' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead [cert-err34-c]
+clang-tidy: eas/src/data/EasEventAdapter.cpp: warning: 'sscanf' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead [cert-err34-c]
+clang-tidy: eas/src/data/EasTaskAdapter.cpp: warning: 'sscanf' used to convert a string to an integer value, but function will not report conversion errors; consider using 'strtol' instead [cert-err34-c]
+flawfinder: eas/src/commands/DeleteEmailCommand.cpp:  [2] (integer) atoi:
+flawfinder: eas/src/commands/FetchCommand.cpp:  [2] (integer) atoi:
+flawfinder: eas/src/commands/FolderSyncCommand.cpp:  [2] (integer) atoi:
+flawfinder: eas/src/commands/GalSearchCommand.cpp:  [2] (integer) atoi:
+flawfinder: eas/src/commands/MeetingResponseCommand.cpp:  [2] (integer) atoi:
+flawfinder: eas/src/commands/MoveEmailCommand.cpp:  [2] (integer) atoi:
+flawfinder: eas/src/commands/PingCommand.cpp:  [2] (integer) atoi:
+flawfinder: eas/src/commands/ProvisionCommand.cpp:  [2] (integer) atoi:
+flawfinder: eas/src/commands/SendMailCommand.cpp:  [2] (integer) atoi:
+flawfinder: eas/src/commands/SyncCommand.cpp:  [2] (integer) atoi:
+
+# the client's protocol state machine is intentionally mutually recursive through
+# CheckQueue()->Run*Command()->QueueCommand()->CheckQueue(); each hop advances one
+# state and the depth is bounded by the number of states
+clang-tidy: eas/src/EasClient.cpp: warning: function 'CheckQueue' is within a recursive call chain [misc-no-recursion]
+clang-tidy: eas/src/EasClient.cpp: warning: function 'QueueCommand' is within a recursive call chain [misc-no-recursion]
+clang-tidy: eas/src/EasClient.cpp: warning: function 'RunFolderSyncCommand' is within a recursive call chain [misc-no-recursion]
+clang-tidy: eas/src/EasClient.cpp: warning: function 'RunOptionsCommand' is within a recursive call chain [misc-no-recursion]
+clang-tidy: eas/src/EasClient.cpp: warning: function 'RunProvisionCommand' is within a recursive call chain [misc-no-recursion]
+
+# consecutive switch branches with identical bodies, kept separate for readability
+clang-tidy: eas/src/EasClient.cpp: warning: switch has 2 consecutive identical branches [bugprone-branch-clone]
+clang-tidy: eas/src/commands/SyncCommand.cpp: warning: switch has 2 consecutive identical branches [bugprone-branch-clone]
+
+# narrowing a MojInt64/size_type to int for a protocol/db field whose range fits
+clang-tidy: eas/src/EasBusDispatcher.cpp: warning: narrowing conversion from 'size_type' (aka 'unsigned long') to signed type 'MojInt64' (aka 'long long') is implementation-defined [bugprone-narrowing-conversions]
+clang-tidy: eas/src/data/EasEmailAdapter.cpp: warning: narrowing conversion from 'int64_t' (aka 'long') to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+clang-tidy: eas/src/data/EasEventAdapter.cpp: warning: narrowing conversion from 'MojInt64' (aka 'long long') to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+clang-tidy: eas/src/data/EasEventAdapter.cpp: warning: narrowing conversion from 'int64_t' (aka 'long') to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+clang-tidy: eas/src/data/EasTaskAdapter.cpp: warning: narrowing conversion from 'MojInt64' (aka 'long long') to signed type 'int' is implementation-defined [bugprone-narrowing-conversions]
+
+# a boost::shared_ptr<DatabaseInterface> passed by value and copied once; micro-opt
+clang-tidy: eas/src/EasBusDispatcher.cpp: warning: parameter 'dbInterface' is passed by value and only copied once; consider moving it to avoid unnecessary copies [performance-unnecessary-value-param]
+
+# a printf-style logging/format helper with a C varargs list (flawfinder flags the
+# vfprintf); matches the service's existing logging style
+clang-tidy: eas/src/EasBusDispatcher.cpp: warning: do not define a C-style variadic function; consider using a function parameter pack or currying instead [cert-dcl50-cpp]
+flawfinder: eas/src/EasBusDispatcher.cpp:  [4] (format) vfprintf:
+
+# false positive: ParseAttendees(easData, attendees) is called with the input
+# 'attendees' then the output 'parsedAttendees'; the heuristic trips on the names,
+# the order (input, output) is correct
+clang-tidy: eas/src/data/EasEventAdapter.cpp: warning: 1st argument 'attendees' (passed to 'easData') looks like it might be swapped with the 2nd, 'parsedAttendees' (passed to 'attendees') [readability-suspicious-call-argument]
+
+# switch on a non-enum protocol byte/int with cases for the values that occur and
+# no default; the fall-through is handled around it
+clang-tidy: eas/src/data/EasContactAdapter.cpp: warning: switching on non-enum value without default case may not cover all cases [bugprone-switch-missing-default-case]
+clang-tidy: eas/src/data/EasEventAdapter.cpp: warning: switching on non-enum value without default case may not cover all cases [bugprone-switch-missing-default-case]
+clang-tidy: eas/src/data/EasTaskAdapter.cpp: warning: switching on non-enum value without default case may not cover all cases [bugprone-switch-missing-default-case]
+clang-tidy: eas/src/wbxml/EasTagCode.cpp: warning: switching on non-enum value without default case may not cover all cases [bugprone-switch-missing-default-case]
+
+# cppcheck style/perf: small accessors could return by const reference, a substr
+# self-assignment, and per-subclass s_log/m_contentType that intentionally shadow
+# EasCommand's (each command has its own logger/content type). Benign
+cppcheck: eas/inc/EasClient.h: performance: Function 'GetAccountIdString()' should return member 'm_accountIdString' by const reference. [returnByReference]
+cppcheck: eas/inc/EasClient.h: performance: Function 'GetPolicyKey()' should return member 'm_policyKey' by const reference. [returnByReference]
+cppcheck: eas/inc/EasClient.h: performance: Function 'GetProtocolVersion()' should return member 'm_protocolVersion' by const reference. [returnByReference]
+cppcheck: eas/inc/commands/DeleteEmailCommand.h: warning: The class 'DeleteEmailCommand' defines member variable with name 's_log' also defined in its parent class 'EasCommand'. [duplInheritedMember]
+cppcheck: eas/inc/commands/FetchCommand.h: warning: The class 'FetchCommand' defines member variable with name 'm_contentType' also defined in its parent class 'EasCommand'. [duplInheritedMember]
+cppcheck: eas/inc/commands/FetchCommand.h: warning: The class 'FetchCommand' defines member variable with name 's_log' also defined in its parent class 'EasCommand'. [duplInheritedMember]
+cppcheck: eas/inc/commands/GalSearchCommand.h: warning: The class 'GalSearchCommand' defines member variable with name 's_log' also defined in its parent class 'EasCommand'. [duplInheritedMember]
+cppcheck: eas/inc/commands/MeetingResponseCommand.h: warning: The class 'MeetingResponseCommand' defines member variable with name 's_log' also defined in its parent class 'EasCommand'. [duplInheritedMember]
+cppcheck: eas/inc/commands/MoveEmailCommand.h: warning: The class 'MoveEmailCommand' defines member variable with name 's_log' also defined in its parent class 'EasCommand'. [duplInheritedMember]
+cppcheck: eas/inc/commands/PingCommand.h: warning: The class 'PingCommand' defines member variable with name 's_log' also defined in its parent class 'EasCommand'. [duplInheritedMember]
+cppcheck: eas/inc/commands/SendMailCommand.h: warning: The class 'SendMailCommand' defines member variable with name 's_log' also defined in its parent class 'EasCommand'. [duplInheritedMember]
+cppcheck: eas/inc/commands/SyncCommand.h: warning: The class 'SyncCommand' defines member variable with name 's_log' also defined in its parent class 'EasCommand'. [duplInheritedMember]
+cppcheck: eas/inc/wbxml/WbxmlEncoder.h: performance: Function 'GetWbxml()' should return member 'm_buffer' by const reference. [returnByReference]
+cppcheck: eas/src/EasBusDispatcher.cpp: performance: Ineffective call of function 'substr' because a prefix of the string is assigned to itself. Use resize() or pop_back() instead. [uselessCallsSubstr]
+cppcheck: eas/src/EasOAuth.cpp: performance: Ineffective call of function 'substr' because a prefix of the string is assigned to itself. Use resize() or pop_back() instead. [uselessCallsSubstr]
+
+# alpha.core.PointerArithm is an experimental clang checker; the arithmetic here is
+# on a buffer the surrounding code treats as an array. Noisy alpha check, benign
+clang-analyzer: eas/src/data/DatabaseInterface.cpp: warning: Pointer arithmetic on non-array variables relies on memory layout, which is dangerous [alpha.core.PointerArithm]
+
+# ResponseHandler::m_currentTag is set when a WBXML tag opens (StartTag) before any
+# switch reads it, and reset to 0 per element; uninitialised in the ctor only
+cppcheck: eas/src/commands/FolderSyncCommand.cpp: warning: Member variable 'ResponseHandler::m_currentTag' is not initialized in the constructor. [uninitMemberVar]
+
+# defensive error checks on helpers that currently always succeed: BuildMime()
+# returns true on every path today and ParseElement() likewise, so cppcheck sees the
+# negated condition as constant. Kept so a future failure path is already handled
+cppcheck: eas/src/commands/SendMailCommand.cpp: style: Condition '!BuildMime(email,mime)' is always false [knownConditionTrueFalse]
+cppcheck: eas/src/wbxml/WbxmlParser.cpp: style: Condition '!ParseElement()' is always false [knownConditionTrueFalse]
+
+# flawfinder: open()/fopen()/read() on local files (the crash handler's /proc and
+# /tmp dumps in EasMain/EasServiceApp, the attachment/MIME cache files); fixed paths
+# or our own data, not attacker-controlled. Levels 1-2, same idiom the tree uses
+flawfinder: eas/src/EasBusDispatcher.cpp:  [2] (misc) fopen:
+flawfinder: eas/src/EasBusDispatcher.cpp:  [2] (misc) open:
+flawfinder: eas/src/EasMain.cpp:  [1] (buffer) read:
+flawfinder: eas/src/EasMain.cpp:  [2] (misc) open:
+flawfinder: eas/src/EasServiceApp.cpp:  [2] (misc) fopen:
+flawfinder: eas/src/EasServiceApp.cpp:  [2] (misc) open:
+flawfinder: eas/src/commands/SendMailCommand.cpp:  [2] (misc) fopen:
+flawfinder: eas/src/commands/SyncCommand.cpp:  [2] (misc) fopen:

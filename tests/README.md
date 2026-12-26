@@ -5,10 +5,10 @@ Three layers: the unit tests of email-common and the three services, the
 sanitizers and valgrind over them, and static analysis and a warning gate
 over the sources.
 
-mojomail is four CMake projects (`common/`, `imap/`, `pop/`, `smtp/`), each
-built by its own recipe. Every script here takes a Yocto recipe workdir
+mojomail is five CMake projects (`common/`, `imap/`, `pop/`, `smtp/`, `eas/`),
+each built by its own recipe. Every script here takes a Yocto recipe workdir
 (`tmp/work/<arch>/mojomail-imap/<ver>`) for the toolchain and the sysroot:
-mojomail-imap's sysroot has what all four need, googletest included. They
+mojomail-imap's sysroot has what all five need, googletest included. They
 build email-common first and the services against it
 (`-DEMAILCOMMON_BUILD_DIR`), so a change to email-common is tested in the
 services too, not against the email-common installed in the sysroot.
@@ -28,6 +28,7 @@ directory:
 | `mojomail-imap-tests` | the IMAP response parsers, the request manager, UID maps, folder list diffs, special-folder picking, the sync engine, local-change sync, the login errors, the IDLE refresh limit |
 | `mojomail-pop-tests` | the old-emails cache |
 | `mojomail-smtp-tests` | CRLF termination, account validation |
+| `mojomail-eas-tests` | the command slot-leak fix: a failed EAS command releases its CommandManager slot, and Complete() is idempotent |
 
 The services' tests are linked from the service's own objects (the
 `mojomail-<service>-core` object library, everything but `main()`), with the
@@ -73,6 +74,13 @@ Tests that pin a fixed bug:
   binding to the gone Wi-Fi address: EADDRNOTAVAIL); an activity's older
   status does not override it; without the subscription the activity's
   status is used
+- `EasCommandFailureTest.*`: a failed EAS command is handed back to the
+  CommandManager (`Failure()` calls `Complete()`), so its active slot is
+  freed instead of leaking; ten failures free all ten slots; and `Complete()`
+  is idempotent (the `m_completed` guard), so a subclass that calls it after
+  `Failure()` does not double-release. Without the fix the manager's ten
+  active slots leaked over a long session and the client wedged in
+  State_Syncing, stranding searchGal/sendMail
 
 Fixed without a test, as nothing here can drive them yet (there is no SMTP
 or IMAP session mock): SMTP's RCPT TO reply codes, the SMTP reply fields
@@ -96,7 +104,7 @@ statically) and the matching `libemail-common.so.2`.
 Hardening (`hardening/`)
 ------------------------
 
-- `run-sanitizers.sh <corei7-64 workdir>`: all four suites under ASan+UBSan
+- `run-sanitizers.sh <corei7-64 workdir>`: all five suites under ASan+UBSan
   (with LeakSanitizer) and TSan, each built with gcc and with clang, and
   under valgrind memcheck on the image toolchain's own build. clang also
   gets its integer and nullability checks, with boost's headers left out
@@ -115,7 +123,7 @@ Hardening (`hardening/`)
   not finished within `MOJ_ANALYSIS_TIMEOUT` seconds (600) is a gating
   finding. A run took about four minutes with 64 parallel jobs, and two
   runs gave the same findings.
-- `build-all.py <workdir>...`: the warning gate. All four components and
+- `build-all.py <workdir>...`: the warning gate. All five components and
   their tests, for each architecture given, with the image's gcc and with
   the host's clang, at `-Wall -Wextra` and with assertions on. A warning in
   mojomail's own files that is not in `warnings-baseline.txt` fails it. Run
