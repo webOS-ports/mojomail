@@ -25,6 +25,8 @@
 #include "client/Command.h"
 #include "CommonErrors.h"
 #include "EasCoreDefs.h"
+#include <glib.h>
+#include <curl/curl.h>
 #include <string>
 #include <vector>
 
@@ -103,6 +105,12 @@ public:
 
     virtual void Run();
 
+    // Drain and tear down the shared HTTP worker pool. Called once from the
+    // service shutdown path (EasBusDispatcher::close()) BEFORE the EasClients are
+    // destroyed, so no worker is still touching a curl handle / command when the
+    // command graph goes away. Safe to call when the pool was never created.
+    static void ShutdownHttpTransfers();
+
 protected:
     void SendRequest();
     void SendRequest(const std::vector<unsigned char>& wbxml);
@@ -113,6 +121,23 @@ protected:
     void SendRequest(const std::vector<unsigned char>& body, const std::string& contentType);
     void SendOptionsRequest();
 
+    // Hand a fully-configured curl handle to the worker pool. `curl` runs
+    // curl_easy_perform() OFF the glib main loop so a long-poll Ping no longer
+    // starves queued interactive commands; when it finishes, cleanup + result
+    // dispatch (OnTransferComplete) happen back on the main thread. Takes
+    // ownership of `curl` and `ownedHeaders` (both freed on the main thread after
+    // completion). Subclasses that build their own handle (e.g. OptionsCommand)
+    // call this instead of curl_easy_perform(). When m_runTransferSync is set the
+    // transfer runs inline on the calling (main) thread instead — see FetchCommand,
+    // whose caller reads the result synchronously right after Run().
+    void PerformTransferAsync(CURL* curl, struct curl_slist* ownedHeaders);
+
+    // Invoked on the MAIN thread once the worker transfer completes. Default
+    // routes a transport error to HandleHttpError() and a completed transfer to
+    // HandleHttpResponse(), exactly as the old inline code did. Virtual so a
+    // subclass could specialise, though none needs to today.
+    virtual void OnTransferComplete(CURLcode result, long httpCode);
+
     virtual void HandleHttpResponse(int statusCode,
                                     const std::vector<unsigned char>& body);
     void HandleHttpError(int errorCode, const std::string& message);
@@ -121,10 +146,24 @@ protected:
     std::vector<unsigned char>  m_responseBody;
     std::vector<std::string>    m_responseHeaders;
 
+    // When true, PerformTransferAsync() runs the transfer inline on the main
+    // thread (legacy synchronous behaviour) instead of on a worker. Only
+    // FetchCommand sets this, because the downloadAttachment flow calls Run() and
+    // reads Succeeded()/GetData() on the very next line. Default false.
+    bool                        m_runTransferSync;
+
 private:
     // CURL callback
     static size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp);
     static size_t HeaderCallback(char* buffer, size_t size, size_t nitems, void* userp);
+
+    // Worker-pool plumbing (defined in EasCommand.cpp). Transfer is the per-request
+    // state carried main-thread -> worker -> main-thread; the two statics are the
+    // GThreadPool worker entry point and the g_idle completion, both C-callable.
+    struct Transfer;
+    static void     TransferWorker(gpointer data, gpointer userData);
+    static gboolean TransferComplete(gpointer data);
+    static GThreadPool* s_httpPool;
 };
 
 #endif /* EASCOMMAND_H_ */

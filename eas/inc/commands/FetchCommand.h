@@ -55,13 +55,17 @@
  *
  * Protocol: [MS-ASCMD] 2.2.1.10 (ItemOperations) / 2.2.3.67.1 (Fetch).
  *
- * NOTE: EasNetworkCommand::SendRequest() is synchronous (curl_easy_perform
- * blocks and HandleHttpResponse() runs inline), so when Run() returns the
- * result members below are already populated. The completion signal
- * (Completed) fires inline from Run() for callers that prefer a slot; the
- * command is NOT routed through the CommandManager, so it does not notify the
- * client's command listener (Complete()/Failure() are overridden to only set
- * state + fire the signal).
+ * NOTE: EasNetworkCommand transfers normally run OFF the main thread (so a Ping
+ * long-poll can't starve interactive commands). This command opts OUT of that by
+ * setting m_runTransferSync in its constructor: curl_easy_perform() runs inline
+ * and HandleHttpResponse() runs inline too, so when Run() returns the result
+ * members below are already populated. That synchronous contract is required by
+ * the downloadAttachment flow (EasBusDispatcher::AttachmentDownloadOp), which
+ * calls Run() and reads Succeeded()/GetData() on the very next line. The
+ * completion signal (Completed) fires inline from Run() for callers that prefer a
+ * slot; the command is NOT routed through the CommandManager, so it does not
+ * notify the client's command listener (Complete()/Failure() are overridden to
+ * only set state + fire the signal).
  */
 class FetchCommand : public EasNetworkCommand
 {

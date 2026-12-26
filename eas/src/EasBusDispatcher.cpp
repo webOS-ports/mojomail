@@ -19,6 +19,7 @@
 #include "EasBusDispatcher.h"
 #include "EasClient.h"
 #include "EasOAuth.h"
+#include "commands/EasCommand.h"
 #include "commands/GalSearchCommand.h"
 #include "commands/FetchCommand.h"
 #include "data/EasAccount.h"
@@ -226,6 +227,12 @@ MojErr EasBusDispatcher::close()
 {
     MojLogTrace(m_log);
     MojLogInfo(m_log, "Closing EAS bus dispatcher");
+
+    // Drain the HTTP worker pool FIRST, before the clients (and their commands)
+    // are destroyed: a worker still inside curl_easy_perform() holds a ref to its
+    // command, which holds an EasClient& — tearing the clients down first would be
+    // a use-after-free if a transfer were still running.
+    EasNetworkCommand::ShutdownHttpTransfers();
 
     // Clean up all clients
     m_clients.clear();

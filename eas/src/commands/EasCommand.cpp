@@ -161,8 +161,192 @@ void EasCommand::SetRequestHeaders(std::vector<std::string>& headers)
 // EasNetworkCommand implementation
 // ============================================================================
 
+// ----------------------------------------------------------------------------
+// Off-main-thread HTTP transfer plumbing
+//
+// The glib main loop dispatches every command (CommandManager::RunCommands via
+// g_idle). Running curl_easy_perform() inline on that thread meant the EAS Ping
+// long-poll (heartbeat ~8-9 min) held the main loop for almost its entire life,
+// starving every queued interactive command (searchGal, sendMail, move/delete,
+// sync, folderSync, provision). The fix: run ONLY curl_easy_perform() on a
+// bounded worker pool, and marshal the result back to the main thread with
+// g_idle_add so all response handling (HandleHttpResponse/HandleHttpError ->
+// db8/luna/command-graph) still runs single-threaded on the main loop.
+//
+// Thread-safety contract:
+//   * Each in-flight request owns its own CURL* (curl_easy_init per call) — a
+//     handle is never shared across threads. curl_global_init() ran once at
+//     startup (EasServiceApp::main), so per-thread curl_easy_* is safe.
+//   * The worker touches ONLY libcurl + this command's own write/header buffers
+//     (m_responseBody/m_responseHeaders), which the main thread does not read
+//     until the worker has posted completion. No Mojo/luna/db8/glib-main calls
+//     on the worker.
+//   * The command is kept alive across the hop by a MojRefCountedPtr held in the
+//     Transfer; the ref is dropped on the main thread in TransferComplete.
+//   * MojRefCounted uses an atomic refcount, so the retain/release are safe even
+//     though we only touch them on the main thread here.
+// ----------------------------------------------------------------------------
+
+GThreadPool* EasNetworkCommand::s_httpPool = NULL;
+
+// Per-request state carried main-thread -> worker -> main-thread. Built and
+// destroyed on the main thread; the worker only reads curl/headers and writes
+// result/httpCode.
+struct EasNetworkCommand::Transfer
+{
+    MojRefCountedPtr<EasNetworkCommand> command;  // keeps the command alive across the hop
+    CURL*               curl;
+    struct curl_slist*  headers;
+    CURLcode            result;
+    long                httpCode;
+
+    Transfer() : curl(NULL), headers(NULL), result(CURLE_OK), httpCode(0) {}
+};
+
+namespace {
+// Bounded worker pool sized to the CommandManager's max concurrency
+// (EasClient constructs CommandManager(10, true)), so we never run more parallel
+// transfers than the manager would ever dispatch.
+const int kEasHttpMaxThreads = 10;
+}
+
+// WORKER THREAD: libcurl only — see the thread-safety contract above.
+void EasNetworkCommand::TransferWorker(gpointer data, gpointer userData)
+{
+    (void)userData;
+    Transfer* t = static_cast<Transfer*>(data);
+
+    t->result = curl_easy_perform(t->curl);
+    t->httpCode = 0;
+    curl_easy_getinfo(t->curl, CURLINFO_RESPONSE_CODE, &t->httpCode);
+
+    // Hand the result back to the main loop. g_idle_add is safe to call from a
+    // non-main thread (it attaches a source to the default main context, which is
+    // internally locked). Do NOT touch the command/curl state after this.
+    g_idle_add(&EasNetworkCommand::TransferComplete, t);
+}
+
+// MAIN THREAD: clean up curl, then dispatch the result into the command graph.
+gboolean EasNetworkCommand::TransferComplete(gpointer data)
+{
+    Transfer* t = static_cast<Transfer*>(data);
+
+    CURLcode result = t->result;
+    long     httpCode = t->httpCode;
+
+    if (t->headers) {
+        curl_slist_free_all(t->headers);
+    }
+    if (t->curl) {
+        curl_easy_cleanup(t->curl);
+    }
+
+    // Hold a local ref so the command survives OnTransferComplete even if that
+    // drops the last external reference (e.g. Complete() -> CommandManager
+    // cleanup); then release by letting `command` go out of scope.
+    MojRefCountedPtr<EasNetworkCommand> command = t->command;
+    delete t;
+
+    if (command.get()) {
+        command->OnTransferComplete(result, httpCode);
+    }
+    return FALSE;  // one-shot idle source
+}
+
+void EasNetworkCommand::PerformTransferAsync(CURL* curl, struct curl_slist* ownedHeaders)
+{
+    // Synchronous opt-out (FetchCommand): run inline so the caller can read the
+    // result on the next line, preserving the legacy contract. Everything runs on
+    // the main thread here, exactly as before.
+    if (m_runTransferSync) {
+        CURLcode res = curl_easy_perform(curl);
+        long httpCode = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
+        if (ownedHeaders) {
+            curl_slist_free_all(ownedHeaders);
+        }
+        curl_easy_cleanup(curl);
+        OnTransferComplete(res, httpCode);
+        return;
+    }
+
+    if (!s_httpPool) {
+        // Lazily create the pool on first use (main thread only). exclusive=FALSE
+        // lets glib share/reap idle worker threads from its global pool.
+        GError* err = NULL;
+        s_httpPool = g_thread_pool_new(&EasNetworkCommand::TransferWorker, NULL,
+                                       kEasHttpMaxThreads, FALSE, &err);
+        if (!s_httpPool) {
+            MojLogError(m_log, "Failed to create HTTP worker pool: %s; running transfer inline",
+                        err ? err->message : "unknown");
+            if (err) {
+                g_error_free(err);
+            }
+            // Degrade gracefully: run inline rather than drop the request.
+            CURLcode res = curl_easy_perform(curl);
+            long httpCode = 0;
+            curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
+            if (ownedHeaders) {
+                curl_slist_free_all(ownedHeaders);
+            }
+            curl_easy_cleanup(curl);
+            OnTransferComplete(res, httpCode);
+            return;
+        }
+    }
+
+    Transfer* t = new Transfer();
+    t->command = MojRefCountedPtr<EasNetworkCommand>(this);  // keep alive across the hop
+    t->curl = curl;
+    t->headers = ownedHeaders;
+
+    GError* err = NULL;
+    if (!g_thread_pool_push(s_httpPool, t, &err)) {
+        MojLogError(m_log, "Failed to queue HTTP transfer: %s; running inline",
+                    err ? err->message : "unknown");
+        if (err) {
+            g_error_free(err);
+        }
+        // Push failed: run inline and clean up the Transfer we built.
+        CURLcode res = curl_easy_perform(curl);
+        long httpCode = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
+        if (ownedHeaders) {
+            curl_slist_free_all(ownedHeaders);
+        }
+        curl_easy_cleanup(curl);
+        t->curl = NULL;      // already cleaned up
+        t->headers = NULL;
+        delete t;
+        OnTransferComplete(res, httpCode);
+    }
+}
+
+void EasNetworkCommand::OnTransferComplete(CURLcode result, long httpCode)
+{
+    if (result != CURLE_OK) {
+        MojLogError(m_log, "CURL error: %s", curl_easy_strerror(result));
+        HandleHttpError(static_cast<int>(result), curl_easy_strerror(result));
+        return;
+    }
+    HandleHttpResponse(static_cast<int>(httpCode), m_responseBody);
+}
+
+void EasNetworkCommand::ShutdownHttpTransfers()
+{
+    if (s_httpPool) {
+        // immediate=TRUE: don't start not-yet-running transfers; wait=TRUE: block
+        // until the in-flight ones return, so no worker is touching a curl handle
+        // or command when the clients are torn down. Any completion those posted
+        // via g_idle_add will not run once the loop stops — harmless at exit.
+        g_thread_pool_free(s_httpPool, TRUE, TRUE);
+        s_httpPool = NULL;
+    }
+}
+
 EasNetworkCommand::EasNetworkCommand(EasClient& client, EasCommandType::Type type, Priority priority)
     : EasCommand(client, type, priority)
+    , m_runTransferSync(false)
 {
 }
 
@@ -208,10 +392,17 @@ void EasNetworkCommand::SendRequest(const std::vector<unsigned char>& wbxml,
     // Set URL
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
 
-    // Set POST data
+    // Set POST data. Use COPYPOSTFIELDS so libcurl owns its own copy of the body:
+    // the transfer now runs on a worker thread (see PerformTransferAsync), after
+    // this function has returned and the caller's WBXML buffer -- often a temporary
+    // (e.g. SendRequest(encoder.GetWbxml())) -- has already been destroyed.
+    // CURLOPT_POSTFIELDS does NOT copy; it would leave the worker reading freed
+    // memory and the server rejects the garbage request as InvalidWBXML (Status
+    // 102). POSTFIELDSIZE must be set before COPYPOSTFIELDS so the binary,
+    // NUL-containing WBXML is copied by length rather than as a C string.
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, wbxml.data());
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, wbxml.size());
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)wbxml.size());
+    curl_easy_setopt(curl, CURLOPT_COPYPOSTFIELDS, wbxml.data());
 
     // Set headers
     struct curl_slist* headers = NULL;
@@ -247,24 +438,11 @@ void EasNetworkCommand::SendRequest(const std::vector<unsigned char>& wbxml,
     curl_easy_setopt(curl, CURLOPT_CAINFO, "/etc/ssl/certs/ca-certificates.crt");
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
 
-    // Perform request
-    CURLcode res = curl_easy_perform(curl);
-
-    long httpCode = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-
-    // Cleanup
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
-
-    if (res != CURLE_OK) {
-        MojLogError(m_log, "CURL error: %s", curl_easy_strerror(res));
-        HandleHttpError(res, curl_easy_strerror(res));
-        return;
-    }
-
-    // Process response
-    HandleHttpResponse(httpCode, m_responseBody);
+    // Run the transfer off the main loop (see the plumbing block above). On
+    // completion, OnTransferComplete() runs HandleHttpError/HandleHttpResponse
+    // back on the main thread. Ownership of `curl` and `headers` passes to the
+    // transfer, which frees them after completion.
+    PerformTransferAsync(curl, headers);
 }
 
 void EasNetworkCommand::SendOptionsRequest()
@@ -297,19 +475,8 @@ void EasNetworkCommand::SendOptionsRequest()
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, HeaderCallback);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, this);
 
-    CURLcode res = curl_easy_perform(curl);
-    long httpCode = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-
-    curl_easy_cleanup(curl);
-
-    if (res != CURLE_OK) {
-        HandleHttpError(res, curl_easy_strerror(res));
-        return;
-    }
-
-    // Process headers
-    HandleHttpResponse(httpCode, m_responseBody);
+    // Off-main-thread transfer; no header slist for this bare OPTIONS probe.
+    PerformTransferAsync(curl, NULL);
 }
 
 void EasNetworkCommand::HandleHttpResponse(int statusCode,

@@ -179,6 +179,12 @@ FetchCommand::FetchCommand(EasClient& client, const std::string& fileReference)
     , m_error(MailError::NONE)
     , m_completedSignal(this)
 {
+    // The downloadAttachment flow (EasBusDispatcher::AttachmentDownloadOp) runs
+    // this command directly — fetch->Run() then reads Succeeded()/GetData() on the
+    // next line — so its transfer MUST stay synchronous. Keep it on the main
+    // thread; the ping is what needed to move off it. (This is a short, user-
+    // initiated foreground fetch, not the long-poll that caused the starvation.)
+    m_runTransferSync = true;
 }
 
 FetchCommand::~FetchCommand()
