@@ -88,6 +88,10 @@ protected:
     MojLogger&      m_log;
     bool            m_running;
     bool            m_cancelled;
+    // Set once the command has been handed back to the CommandManager (via
+    // Complete()). Makes Complete() idempotent so Failure()->Complete() and an
+    // explicit Complete() in a subclass can't double-release the command.
+    bool            m_completed;
     // Content-Type sent with the POST body. Defaults to the WBXML type every EAS
     // command uses; SendMailCommand's protocol-12.x path overrides it to send the
     // raw MIME message as the body (see EasNetworkCommand::SendRequest overload).

@@ -177,7 +177,9 @@ GalSearchCommand::GalSearchCommand(EasClient& client,
                                    MojServiceMessage* msg,
                                    const std::string& query,
                                    int limit)
-    : EasNetworkCommand(client, EasCommandType::Search)
+    // HighPriority: a GAL lookup is a user waiting on the To:/search field, so it
+    // jumps ahead of queued background Sync/Ping work in the command manager.
+    : EasNetworkCommand(client, EasCommandType::Search, HighPriority)
     , m_msg(msg)
     , m_query(query)
     , m_limit(limit)

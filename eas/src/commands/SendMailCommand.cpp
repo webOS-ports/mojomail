@@ -96,7 +96,9 @@ std::string FormatAddress(const MojObject& addr)
 
 SendMailCommand::SendMailCommand(EasClient& client, MojServiceMessage* msg,
                                  const MojObject& emailId)
-    : EasNetworkCommand(client, EasCommandType::SendMail)
+    // HighPriority: sending is a user-initiated action, so it should not sit
+    // behind a backlog of background Sync/Ping commands in the manager.
+    : EasNetworkCommand(client, EasCommandType::SendMail, HighPriority)
     , m_emailId(emailId)
     , m_haveInline(false)
     , m_msg(msg)
@@ -110,7 +112,8 @@ SendMailCommand::SendMailCommand(EasClient& client, MojServiceMessage* msg,
 
 SendMailCommand::SendMailCommand(EasClient& client, MojServiceMessage* msg,
                                  const MojObject& email, bool inlineEmail)
-    : EasNetworkCommand(client, EasCommandType::SendMail)
+    // HighPriority: see the other SendMailCommand ctor.
+    : EasNetworkCommand(client, EasCommandType::SendMail, HighPriority)
     , m_inlineEmail(email)
     , m_haveInline(inlineEmail)
     , m_msg(msg)

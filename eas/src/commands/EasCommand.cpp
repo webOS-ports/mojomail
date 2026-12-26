@@ -58,6 +58,7 @@ EasCommand::EasCommand(EasClient& client, EasCommandType::Type type, Priority pr
     , m_log(s_log)
     , m_running(false)
     , m_cancelled(false)
+    , m_completed(false)
     , m_contentType("application/vnd.ms-sync.wbxml")
 {
 }
@@ -88,6 +89,13 @@ void EasCommand::Cancel()
 
 void EasCommand::Complete()
 {
+    // Idempotent: a command is handed back to the CommandManager exactly once.
+    // Guards against Failure()->Complete() followed by a subclass's own explicit
+    // Complete() (e.g. GalSearchCommand), and any other double-release path.
+    if (m_completed) {
+        return;
+    }
+    m_completed = true;
     MojLogInfo(m_log, "Command complete: %s", GetCommandName().c_str());
     m_running = false;
     Command::Complete();  // Calls listener's CommandComplete
@@ -98,8 +106,18 @@ void EasCommand::Failure(MailError::ErrorCode error, const std::string& message)
     MojLogError(m_log, "Command failed: %s - %s (error %d)",
                 GetCommandName().c_str(), message.c_str(), error);
     m_running = false;
-    // Notify client of failure
-    // m_client.CommandFailure(this);
+    // A failed command is finished, so release it from the CommandManager to free
+    // its active slot. Without this, every Sync/FolderSync/Ping/Options/Provision
+    // that called the base Failure() (they do not override it) stayed in the
+    // manager's active list forever: the manager caps concurrency at 10, so after
+    // ~10 accumulated failures (transient sync errors, invalid sync keys, ping
+    // drops over a long session) every slot was leaked and the client wedged in
+    // State_Syncing with no transfer in flight, stranding all queued commands -
+    // searchGal, sendMail, etc. - which never dispatched. Complete() is idempotent,
+    // so GalSearchCommand/anyone that already calls Complete() after Failure() is
+    // unaffected. This also lets CommandComplete() see active==0 and advance the
+    // state machine (Syncing -> Idle -> StartPing) instead of staying Syncing.
+    Complete();
 }
 
 void EasCommand::HandleHttpResponse(int statusCode, const std::vector<unsigned char>& body)
