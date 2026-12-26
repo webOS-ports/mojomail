@@ -101,25 +101,13 @@ void OptionsCommand::Run()
     // Timeout
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
 
-    // Perform request
-    CURLcode res = curl_easy_perform(curl);
-
-    long httpCode = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-
-    curl_slist_free_all(authHeaders);
-    curl_easy_cleanup(curl);
-
-    if (res != CURLE_OK) {
-        MojLogError(s_log, "CURL error: %s", curl_easy_strerror(res));
-        Failure(MailError::CONNECTION_FAILED, curl_easy_strerror(res));
-        return;
-    }
-
-    MojLogInfo(s_log, "OPTIONS response: HTTP %ld", httpCode);
-
-    // Process response
-    HandleHttpResponse(httpCode, m_responseBody);
+    // Run the OPTIONS transfer off the glib main loop (same worker pool as every
+    // other EAS request — see EasNetworkCommand's transfer plumbing). On
+    // completion, EasNetworkCommand::OnTransferComplete() routes a transport error
+    // to HandleHttpError() (-> Failure(CONNECTION_FAILED), matching the old inline
+    // path) and a completed probe to this command's HandleHttpResponse(), both on
+    // the main thread. Ownership of `curl` and `authHeaders` passes to the transfer.
+    PerformTransferAsync(curl, authHeaders);
 }
 
 void OptionsCommand::HandleHttpResponse(int statusCode,

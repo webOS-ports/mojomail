@@ -1,5 +1,9 @@
 {
     "com.palm.service.accounts": [ "mojomail-eas.operation" ],
     "com.palm.app.accounts": [ "mojomail-eas.operation" ],
-    "com.palm.app.email": [ "mojomail-eas.operation" ]
+    "com.palm.app.accounts-*": [ "mojomail-eas.operation" ],
+    "com.palm.app.email": [ "mojomail-eas.operation" ],
+    "com.palm.app.email-*": [ "mojomail-eas.operation" ],
+    "com.palm.app.contacts": [ "mojomail-eas.operation" ],
+    "com.palm.app.contacts-*": [ "mojomail-eas.operation" ]
 }

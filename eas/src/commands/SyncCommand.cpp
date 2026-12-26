@@ -22,9 +22,131 @@
 #include "wbxml/WbxmlParser.h"
 #include "wbxml/EasTagCode.h"
 #include "data/EasEmailAdapter.h"
+#include "data/EasEventAdapter.h"
+#include "data/EasContactAdapter.h"
+#include "data/EasTaskAdapter.h"
 #include "data/DatabaseInterface.h"
+#include "data/DatabaseAdapter.h"   // email-common: GetNextPage() db8 paging helper
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 MojLogger SyncCommand::s_log("com.palm.eas.command.sync");
+
+namespace {
+
+// Root for on-disk EAS message bodies. Everything on LuneOS runs as root, so a
+// plain file here is readable by the Email app's webview, which renders the body
+// from parts[].path -- not from inline content.
+const char* const kBodyRoot = "/var/lib/mojomail-eas/bodies";
+
+void MakeDirs(const std::string& path)
+{
+    std::string partial;
+    for (size_t i = 0; i < path.length(); ++i) {
+        partial += path[i];
+        if (path[i] == '/' && partial.length() > 1) {
+            mkdir(partial.c_str(), 0755);  // ignore EEXIST
+        }
+    }
+    mkdir(path.c_str(), 0755);
+}
+
+std::string SanitizeFileName(const std::string& in)
+{
+    std::string out;
+    out.reserve(in.length());
+    for (size_t i = 0; i < in.length(); ++i) {
+        char c = in[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+            out += c;
+        } else {
+            out += '_';
+        }
+    }
+    if (out.empty()) {
+        out = "body";
+    }
+    return out;
+}
+
+// One parsed <airsyncbase:Attachment>. Kept as a plain struct (not a MojObject)
+// so BuildDbObject only ever writes fields out, never reads typed ints back.
+struct AttachmentInfo {
+    std::string fileRef;      // airsyncbase:FileReference (used to download later)
+    std::string contentId;    // airsyncbase:ContentId (for cid: inline images)
+    std::string mimeType;     // airsyncbase:ContentType
+    std::string displayName;  // airsyncbase:DisplayName
+    bool        isInline;     // airsyncbase:IsInline
+    int         method;       // airsyncbase:Method
+    int         estimatedSize;// airsyncbase:EstimatedDataSize
+    AttachmentInfo() : isInline(false), method(0), estimatedSize(0) {}
+};
+
+// Turn ParseFromEas's transient body fields into an on-disk "body" part the Email
+// app can render (parts[].path + mimeType, type "body"). No-op when there is no
+// body. Always removes the transients so they are never persisted, and keeping
+// the (potentially large/invalid-JSON) body out of the db8 object avoids the
+// "invalid json" put failures seen when it was stored inline.
+void WriteBodyPartToFile(MojObject& dbObj, const MojObject& accountId,
+                         const MojObject& folderId)
+{
+    bool found = false;
+
+    MojString bodyData;
+    if (dbObj.get(EasEmailAdapter::TRANSIENT_BODY_DATA, bodyData, found) != MojErrNone || !found) {
+        return;
+    }
+
+    MojString bodyMime;
+    dbObj.get(EasEmailAdapter::TRANSIENT_BODY_MIME, bodyMime, found);
+    std::string mime = (found && bodyMime.length())
+                       ? std::string(bodyMime.data(), bodyMime.length())
+                       : std::string("text/plain");
+
+    MojString serverId;
+    dbObj.get(EasEmailAdapter::SERVER_ID, serverId, found);
+
+    MojString accIdStr, folderIdStr;
+    accountId.stringValue(accIdStr);
+    folderId.stringValue(folderIdStr);
+
+    std::string dir = std::string(kBodyRoot) + "/" +
+                      SanitizeFileName(std::string(accIdStr.data(), accIdStr.length()));
+    MakeDirs(dir);
+
+    std::string base = SanitizeFileName(std::string(folderIdStr.data(), folderIdStr.length())) +
+                       "_" + SanitizeFileName(std::string(serverId.data(), serverId.length()));
+    const char* ext = (mime == "text/html") ? "html" : "txt";
+    std::string path = dir + "/" + base + "." + ext;
+
+    FILE* f = fopen(path.c_str(), "wb");
+    if (f) {
+        if (bodyData.length() > 0) {
+            fwrite(bodyData.data(), 1, bodyData.length(), f);
+        }
+        fclose(f);
+
+        MojObject part;
+        part.putString("type", "body");
+        part.putString("mimeType", mime.c_str());
+        part.putString("path", path.c_str());
+
+        MojObject parts;
+        parts.push(part);
+        dbObj.put("parts", parts);
+    }
+
+    // Never persist the raw body in the db8 object.
+    dbObj.del(EasEmailAdapter::TRANSIENT_BODY_DATA, found);
+    dbObj.del(EasEmailAdapter::TRANSIENT_BODY_MIME, found);
+}
+
+} // namespace
 
 /**
  * Response handler for parsing Sync WBXML response
@@ -61,6 +183,11 @@ public:
         , m_inChange(false)
         , m_inDelete(false)
         , m_inApplicationData(false)
+        , m_inAttachments(false)
+        , m_inAttachment(false)
+        , m_inRecurrence(false)
+        , m_inAttendees(false)
+        , m_inAttendee(false)
         , m_currentTag(0)
     {
     }
@@ -78,13 +205,11 @@ public:
                 break;
             case EasTagCode::AirSync_Add:
                 m_inAdd = true;
-                m_currentItem = MojObject();
-                m_currentServerId.clear();
+                ResetItemState();
                 break;
             case EasTagCode::AirSync_Change:
                 m_inChange = true;
-                m_currentItem = MojObject();
-                m_currentServerId.clear();
+                ResetItemState();
                 break;
             case EasTagCode::AirSync_Delete:
                 m_inDelete = true;
@@ -93,9 +218,32 @@ public:
             case EasTagCode::AirSync_ApplicationData:
                 m_inApplicationData = true;
                 break;
+            case EasTagCode::AirSyncBase_Attachments:
+                m_inAttachments = true;
+                break;
+            case EasTagCode::AirSyncBase_Attachment:
+                m_inAttachment = true;
+                m_currentAttachment = AttachmentInfo();
+                break;
             case EasTagCode::AirSync_MoreAvailable:
                 m_cmd.m_moreAvailable = true;
                 break;
+
+            // Calendar sub-structures: start a fresh container that the matching
+            // EndElement attaches to m_currentItem.
+            case EasTagCode::Calendar_Recurrence:
+                m_inRecurrence = true;
+                m_recurrence = MojObject();
+                break;
+            case EasTagCode::Calendar_Attendees:
+                m_inAttendees = true;
+                m_attendees = MojObject();
+                break;
+            case EasTagCode::Calendar_Attendee:
+                m_inAttendee = true;
+                m_attendee = MojObject();
+                break;
+
             default:
                 break;
         }
@@ -112,6 +260,7 @@ public:
                 break;
             case EasTagCode::AirSync_Add:
                 if (!m_currentServerId.empty()) {
+                    FinalizeItem();
                     m_currentItem.putString("serverId", m_currentServerId.c_str());
                     m_cmd.m_serverAdds.push_back(BuildDbObject(m_currentItem));
                 }
@@ -119,6 +268,7 @@ public:
                 break;
             case EasTagCode::AirSync_Change:
                 if (!m_currentServerId.empty()) {
+                    FinalizeItem();
                     m_currentItem.putString("serverId", m_currentServerId.c_str());
                     m_cmd.m_serverChanges.push_back(BuildDbObject(m_currentItem));
                 }
@@ -133,6 +283,34 @@ public:
             case EasTagCode::AirSync_ApplicationData:
                 m_inApplicationData = false;
                 break;
+            case EasTagCode::AirSyncBase_Attachments:
+                m_inAttachments = false;
+                break;
+            case EasTagCode::AirSyncBase_Attachment:
+                m_currentAttachments.push_back(m_currentAttachment);
+                m_inAttachment = false;
+                break;
+
+            // Calendar sub-structures: attach the completed container.
+            case EasTagCode::Calendar_Recurrence:
+                if (m_inRecurrence && !m_recurrence.empty()) {
+                    m_currentItem.put("recurrence", m_recurrence);
+                }
+                m_inRecurrence = false;
+                break;
+            case EasTagCode::Calendar_Attendee:
+                if (m_inAttendee && !m_attendee.empty()) {
+                    m_attendees.push(m_attendee);
+                }
+                m_inAttendee = false;
+                break;
+            case EasTagCode::Calendar_Attendees:
+                if (m_inAttendees && m_attendees.size() > 0) {
+                    m_currentItem.put("attendees", m_attendees);
+                }
+                m_inAttendees = false;
+                break;
+
             default:
                 break;
         }
@@ -179,7 +357,11 @@ public:
 
         // ApplicationData properties (email fields, etc.)
         if (m_inApplicationData && (m_inAdd || m_inChange)) {
-            ParseApplicationDataField(text);
+            if (m_inAttachment) {
+                ParseAttachmentField(text);
+            } else {
+                ParseApplicationDataField(text);
+            }
         }
     }
 
@@ -189,20 +371,64 @@ public:
     }
 
 private:
-    // Convert the raw EAS-field item (subject/from/to/... as parsed straight off
-    // the wire) into a proper db8 object via EasEmailAdapter, stamped with the
-    // folderId/accountId every stored item needs. Only Email collections are
-    // wired to an adapter yet (EasContactAdapter/EasEventAdapter/EasTaskAdapter
-    // exist for the other collection classes but aren't hooked up here) — other
-    // classes fall back to the raw item so nothing is silently dropped, just
-    // not translated into the right schema.
+    // Clear the current item and all per-item sub-state at the start of an
+    // Add/Change so nothing leaks from the previous item.
+    void ResetItemState()
+    {
+        m_currentItem = MojObject();
+        m_currentServerId.clear();
+        m_currentAttachments.clear();
+        m_recurrence = MojObject();
+        m_attendees = MojObject();
+        m_attendee = MojObject();
+        m_categories = MojObject();
+        m_inRecurrence = false;
+        m_inAttendees = false;
+        m_inAttendee = false;
+    }
+
+    // Attach accumulated sub-state that isn't bounded by its own container
+    // element close. Categories arrive as repeated <Category> children of a
+    // <Categories> element; Calendar and Tasks adapters both read "categories".
+    void FinalizeItem()
+    {
+        if (m_categories.size() > 0) {
+            m_currentItem.put("categories", m_categories);
+        }
+    }
+
+    // Convert the raw EAS-field item (parsed straight off the wire with the key
+    // names each adapter's ParseFromEas() expects) into a proper db8 object via
+    // the adapter for this collection class, stamped with the folderId/accountId
+    // every stored item needs. Unknown/unmapped classes (e.g. Notes) fall back
+    // to the raw item so nothing is silently dropped, just not translated.
     MojObject BuildDbObject(const MojObject& rawItem)
     {
-        if (m_cmd.m_collectionClass != "Email") {
+        MojObject dbObj;
+
+        if (m_cmd.m_collectionClass == "Email") {
+            EasEmailAdapter::ParseFromEas(rawItem, dbObj);
+            dbObj.put("folderId", m_cmd.m_folderId);
+            dbObj.put("accountId", m_cmd.GetClient().GetAccountId());
+            // Write the body to a file and turn it into a "body" part (and drop
+            // the transient inline body); the Email app renders from the file.
+            WriteBodyPartToFile(dbObj, m_cmd.GetClient().GetAccountId(), m_cmd.m_folderId);
+            // Append one part per attachment/inline image so the app can list them
+            // and resolve cid: images (section carries the FileReference for download).
+            AppendAttachmentParts(dbObj);
+            return dbObj;
+        }
+
+        if (m_cmd.m_collectionClass == "Calendar") {
+            EasEventAdapter::ParseFromEas(rawItem, dbObj);
+        } else if (m_cmd.m_collectionClass == "Contacts") {
+            EasContactAdapter::ParseFromEas(rawItem, dbObj);
+        } else if (m_cmd.m_collectionClass == "Tasks") {
+            EasTaskAdapter::ParseFromEas(rawItem, dbObj);
+        } else {
             return rawItem;
         }
-        MojObject dbObj;
-        EasEmailAdapter::ParseFromEas(rawItem, dbObj);
+
         dbObj.put("folderId", m_cmd.m_folderId);
         dbObj.put("accountId", m_cmd.GetClient().GetAccountId());
         return dbObj;
@@ -257,9 +483,326 @@ private:
                 m_currentItem.putString("body", text.c_str());
                 break;
 
+            // ================================================================
+            // Calendar fields (code page 0x04). Keys match EasEventAdapter.
+            // Recurrence/attendee sub-fields are routed into m_recurrence /
+            // m_attendee, which the container EndElement attaches.
+            // ================================================================
+            case EasTagCode::Calendar_Subject:
+                m_currentItem.putString("subject", text.c_str());
+                break;
+            case EasTagCode::Calendar_Location:
+                m_currentItem.putString("location", text.c_str());
+                break;
+            case EasTagCode::Calendar_StartTime:
+                m_currentItem.putString("startTime", text.c_str());
+                break;
+            case EasTagCode::Calendar_EndTime:
+                m_currentItem.putString("endTime", text.c_str());
+                break;
+            case EasTagCode::Calendar_AllDayEvent:
+                m_currentItem.putBool("allDayEvent", text != "0");
+                break;
+            case EasTagCode::Calendar_BusyStatus:
+                m_currentItem.putInt("busyStatus", atoi(text.c_str()));
+                break;
+            case EasTagCode::Calendar_Sensitivity:
+                m_currentItem.putInt("sensitivity", atoi(text.c_str()));
+                break;
+            case EasTagCode::Calendar_OrganizerEmail:
+                m_currentItem.putString("organizerEmail", text.c_str());
+                break;
+            case EasTagCode::Calendar_OrganizerName:
+                m_currentItem.putString("organizerName", text.c_str());
+                break;
+            case EasTagCode::Calendar_UID:
+                m_currentItem.putString("uid", text.c_str());
+                break;
+            case EasTagCode::Calendar_Reminder:
+                m_currentItem.putInt("reminder", atoi(text.c_str()));
+                break;
+            case EasTagCode::Calendar_Category:
+                m_categories.pushString(text.c_str());
+                break;
+            case EasTagCode::Calendar_Body:  // 2.5 legacy
+                m_currentItem.putString("body", text.c_str());
+                break;
+            // Recurrence sub-fields (inside <Recurrence>)
+            case EasTagCode::Calendar_RecurrenceType:
+                m_recurrence.putInt("type", atoi(text.c_str()));
+                break;
+            case EasTagCode::Calendar_RecurrenceInterval:
+                m_recurrence.putInt("interval", atoi(text.c_str()));
+                break;
+            case EasTagCode::Calendar_RecurrenceOccurrences:
+                m_recurrence.putInt("occurrences", atoi(text.c_str()));
+                break;
+            case EasTagCode::Calendar_RecurrenceUntil:
+                m_recurrence.putString("until", text.c_str());
+                break;
+            case EasTagCode::Calendar_RecurrenceDayOfWeek:
+                m_recurrence.putInt("dayOfWeek", atoi(text.c_str()));
+                break;
+            case EasTagCode::Calendar_RecurrenceDayOfMonth:
+                m_recurrence.putInt("dayOfMonth", atoi(text.c_str()));
+                break;
+            case EasTagCode::Calendar_RecurrenceMonthOfYear:
+                m_recurrence.putInt("monthOfYear", atoi(text.c_str()));
+                break;
+            // Attendee sub-fields (inside <Attendees><Attendee>)
+            case EasTagCode::Calendar_AttendeeEmail:
+                m_attendee.putString("email", text.c_str());
+                break;
+            case EasTagCode::Calendar_AttendeeName:
+                m_attendee.putString("name", text.c_str());
+                break;
+            case EasTagCode::Calendar_AttendeeStatus:
+                m_attendee.putInt("attendeeStatus", atoi(text.c_str()));
+                break;
+            case EasTagCode::Calendar_AttendeeType:
+                m_attendee.putInt("attendeeType", atoi(text.c_str()));
+                break;
+
+            // ================================================================
+            // Contacts fields (code pages 0x01 / 0x0C). Keys match
+            // EasContactAdapter.
+            // ================================================================
+            case EasTagCode::Contacts_FirstName:
+                m_currentItem.putString("firstName", text.c_str());
+                break;
+            case EasTagCode::Contacts_LastName:
+                m_currentItem.putString("lastName", text.c_str());
+                break;
+            case EasTagCode::Contacts_MiddleName:
+                m_currentItem.putString("middleName", text.c_str());
+                break;
+            case EasTagCode::Contacts_Title:
+                m_currentItem.putString("title", text.c_str());
+                break;
+            case EasTagCode::Contacts_Suffix:
+                m_currentItem.putString("suffix", text.c_str());
+                break;
+            case EasTagCode::Contacts2_NickName:
+                m_currentItem.putString("nickName", text.c_str());
+                break;
+            // Phone numbers
+            case EasTagCode::Contacts_HomePhoneNumber:
+                m_currentItem.putString("homePhoneNumber", text.c_str());
+                break;
+            case EasTagCode::Contacts_Home2PhoneNumber:
+                m_currentItem.putString("home2PhoneNumber", text.c_str());
+                break;
+            case EasTagCode::Contacts_BusinessPhoneNumber:
+                m_currentItem.putString("businessPhoneNumber", text.c_str());
+                break;
+            case EasTagCode::Contacts_Business2PhoneNumber:
+                m_currentItem.putString("business2PhoneNumber", text.c_str());
+                break;
+            case EasTagCode::Contacts_MobilePhoneNumber:
+                m_currentItem.putString("mobilePhoneNumber", text.c_str());
+                break;
+            case EasTagCode::Contacts_CarPhoneNumber:
+                m_currentItem.putString("carPhoneNumber", text.c_str());
+                break;
+            case EasTagCode::Contacts_HomeFaxNumber:
+                m_currentItem.putString("homeFaxNumber", text.c_str());
+                break;
+            case EasTagCode::Contacts_BusinessFaxNumber:
+                m_currentItem.putString("businessFaxNumber", text.c_str());
+                break;
+            case EasTagCode::Contacts_PagerNumber:
+                m_currentItem.putString("pagerNumber", text.c_str());
+                break;
+            case EasTagCode::Contacts_AssistantPhoneNumber:
+                m_currentItem.putString("assistantPhoneNumber", text.c_str());
+                break;
+            case EasTagCode::Contacts_RadioPhoneNumber:
+                m_currentItem.putString("radioPhoneNumber", text.c_str());
+                break;
+            case EasTagCode::Contacts2_CompanyMainPhone:
+                m_currentItem.putString("companyMainPhone", text.c_str());
+                break;
+            // Emails
+            case EasTagCode::Contacts_Email1Address:
+                m_currentItem.putString("email1Address", text.c_str());
+                break;
+            case EasTagCode::Contacts_Email2Address:
+                m_currentItem.putString("email2Address", text.c_str());
+                break;
+            case EasTagCode::Contacts_Email3Address:
+                m_currentItem.putString("email3Address", text.c_str());
+                break;
+            // Home address
+            case EasTagCode::Contacts_HomeStreet:
+                m_currentItem.putString("homeAddressStreet", text.c_str());
+                break;
+            case EasTagCode::Contacts_HomeCity:
+                m_currentItem.putString("homeAddressCity", text.c_str());
+                break;
+            case EasTagCode::Contacts_HomeState:
+                m_currentItem.putString("homeAddressState", text.c_str());
+                break;
+            case EasTagCode::Contacts_HomePostalCode:
+                m_currentItem.putString("homeAddressPostalCode", text.c_str());
+                break;
+            case EasTagCode::Contacts_HomeCountry:
+                m_currentItem.putString("homeAddressCountry", text.c_str());
+                break;
+            // Business address
+            case EasTagCode::Contacts_BusinessStreet:
+                m_currentItem.putString("businessAddressStreet", text.c_str());
+                break;
+            case EasTagCode::Contacts_BusinessCity:
+                m_currentItem.putString("businessAddressCity", text.c_str());
+                break;
+            case EasTagCode::Contacts_BusinessState:
+                m_currentItem.putString("businessAddressState", text.c_str());
+                break;
+            case EasTagCode::Contacts_BusinessPostalCode:
+                m_currentItem.putString("businessAddressPostalCode", text.c_str());
+                break;
+            case EasTagCode::Contacts_BusinessCountry:
+                m_currentItem.putString("businessAddressCountry", text.c_str());
+                break;
+            // Organization
+            case EasTagCode::Contacts_CompanyName:
+                m_currentItem.putString("companyName", text.c_str());
+                break;
+            case EasTagCode::Contacts_Department:
+                m_currentItem.putString("department", text.c_str());
+                break;
+            case EasTagCode::Contacts_JobTitle:
+                m_currentItem.putString("jobTitle", text.c_str());
+                break;
+            case EasTagCode::Contacts_OfficeLocation:
+                m_currentItem.putString("officeLocation", text.c_str());
+                break;
+            // Misc
+            case EasTagCode::Contacts_Birthday:
+                m_currentItem.putString("birthday", text.c_str());
+                break;
+            case EasTagCode::Contacts_Picture:
+                m_currentItem.putString("picture", text.c_str());
+                break;
+            case EasTagCode::Contacts_Body:  // 2.5 legacy note body
+                m_currentItem.putString("body", text.c_str());
+                break;
+
+            // ================================================================
+            // Tasks fields (code page 0x09). Keys match EasTaskAdapter.
+            // The UTC date variants are preferred (the adapter parses them as
+            // UTC); the local variants are intentionally not mapped.
+            // ================================================================
+            case EasTagCode::Tasks_Subject:
+                m_currentItem.putString("subject", text.c_str());
+                break;
+            case EasTagCode::Tasks_UtcDueDate:
+                m_currentItem.putString("dueDate", text.c_str());
+                break;
+            case EasTagCode::Tasks_UtcStartDate:
+                m_currentItem.putString("startDate", text.c_str());
+                break;
+            case EasTagCode::Tasks_DateCompleted:
+                m_currentItem.putString("dateCompleted", text.c_str());
+                break;
+            case EasTagCode::Tasks_Importance:
+                m_currentItem.putInt("importance", atoi(text.c_str()));
+                break;
+            case EasTagCode::Tasks_Complete:
+                m_currentItem.putBool("complete", text != "0");
+                break;
+            case EasTagCode::Tasks_Sensitivity:
+                m_currentItem.putInt("sensitivity", atoi(text.c_str()));
+                break;
+            case EasTagCode::Tasks_ReminderTime:
+                m_currentItem.putString("reminderTime", text.c_str());
+                break;
+            case EasTagCode::Tasks_ReminderSet:
+                m_currentItem.putBool("reminderSet", text != "0");
+                break;
+            case EasTagCode::Tasks_Category:
+                m_categories.pushString(text.c_str());
+                break;
+            case EasTagCode::Tasks_Body:  // 2.5 legacy note body
+                m_currentItem.putString("body", text.c_str());
+                break;
+
             default:
                 break;
         }
+    }
+
+    // Parse a field inside an <airsyncbase:Attachment>. Routed here (instead of
+    // ParseApplicationDataField) while m_inAttachment is set, so attachment
+    // ContentType/EstimatedDataSize do not overwrite the body's fields.
+    void ParseAttachmentField(const std::string& text)
+    {
+        switch (m_currentTag) {
+            case EasTagCode::AirSyncBase_FileReference:
+                m_currentAttachment.fileRef = text;
+                break;
+            case EasTagCode::AirSyncBase_ContentId:
+                m_currentAttachment.contentId = text;
+                break;
+            case EasTagCode::AirSyncBase_ContentType:
+                m_currentAttachment.mimeType = text;
+                break;
+            case EasTagCode::AirSyncBase_DisplayName:
+                m_currentAttachment.displayName = text;
+                break;
+            case EasTagCode::AirSyncBase_IsInline:
+                m_currentAttachment.isInline = (text == "1");
+                break;
+            case EasTagCode::AirSyncBase_Method:
+                m_currentAttachment.method = atoi(text.c_str());
+                break;
+            case EasTagCode::AirSyncBase_EstimatedDataSize:
+                m_currentAttachment.estimatedSize = atoi(text.c_str());
+                break;
+            default:
+                break;
+        }
+    }
+
+    // Append one email "part" per collected attachment to dbObj.parts, alongside
+    // the body part WriteBodyPartToFile() already added. The partId (_id) is
+    // <serverId>_<index> so the Email app can map its downloadAttachment partId
+    // back to a part; "section" carries the EAS FileReference used to fetch it.
+    void AppendAttachmentParts(MojObject& dbObj)
+    {
+        if (m_currentAttachments.empty()) {
+            return;
+        }
+
+        MojObject parts;
+        dbObj.get("parts", parts);  // body part, if any (2-arg bool get)
+
+        for (size_t i = 0; i < m_currentAttachments.size(); ++i) {
+            const AttachmentInfo& att = m_currentAttachments[i];
+
+            char idbuf[96];
+            snprintf(idbuf, sizeof(idbuf), "%s_%zu", m_currentServerId.c_str(), i);
+
+            MojObject part;
+            part.putString("_id", idbuf);
+            part.putString("type", att.isInline ? "inline" : "attachment");
+            if (!att.contentId.empty()) {
+                part.putString("contentId", att.contentId.c_str());
+            }
+            part.putString("mimeType",
+                           att.mimeType.empty() ? "application/octet-stream"
+                                                : att.mimeType.c_str());
+            if (!att.displayName.empty()) {
+                part.putString("name", att.displayName.c_str());
+            }
+            part.putInt("estimatedSize", att.estimatedSize);
+            part.putString("section", att.fileRef.c_str());
+            part.putString("path", "");
+
+            parts.push(part);
+        }
+
+        dbObj.put("parts", parts);
     }
 
     SyncCommand&            m_cmd;
@@ -269,25 +812,53 @@ private:
     bool                    m_inChange;
     bool                    m_inDelete;
     bool                    m_inApplicationData;
+    bool                    m_inAttachments;
+    bool                    m_inAttachment;
+    bool                    m_inRecurrence;
+    bool                    m_inAttendees;
+    bool                    m_inAttendee;
     EasTagCode::EasTag      m_currentTag;
 
     // Current item being parsed
     MojObject               m_currentItem;
     std::string             m_currentServerId;
+
+    // Attachments (airsyncbase:Attachments) collected for the current item.
+    // BuildDbObject() turns these into email "parts".
+    AttachmentInfo              m_currentAttachment;
+    std::vector<AttachmentInfo> m_currentAttachments;
+
+    // Sub-structures accumulated while parsing a Calendar item (attached to
+    // m_currentItem when their container element closes). m_categories is used
+    // by Calendar and Tasks items.
+    MojObject               m_recurrence;
+    MojObject               m_attendees;
+    MojObject               m_attendee;
+    MojObject               m_categories;
 };
 
 SyncCommand::SyncCommand(EasClient& client, const MojObject& folderId)
     : EasNetworkCommand(client, EasCommandType::Sync)
     , m_folderId(folderId)
     , m_filterType(Filter_3Days)
-    , m_bodyType(Body_PlainText)
+    , m_bodyType(Body_HTML)
     , m_truncationSize(32768)
     , m_windowSize(25)
     , m_getChanges(true)
     , m_status(0)
     , m_moreAvailable(false)
+    , m_taskListResolved(false)
+    , m_calendarResolved(false)
+    , m_existingIdsResolved(false)
     , m_putItemsSlot(this, &SyncCommand::PutItemsResponse)
+    , m_mergeItemsSlot(this, &SyncCommand::PutItemsResponse)
     , m_deleteItemsSlot(this, &SyncCommand::DeleteItemsResponse)
+    , m_getTaskListSlot(this, &SyncCommand::GetTaskListResponse)
+    , m_createTaskListSlot(this, &SyncCommand::CreateTaskListResponse)
+    , m_getCalendarSlot(this, &SyncCommand::GetCalendarResponse)
+    , m_createCalendarSlot(this, &SyncCommand::CreateCalendarResponse)
+    , m_updateFolderSyncKeySlot(this, &SyncCommand::UpdateFolderSyncKeyResponse)
+    , m_getExistingIdsSlot(this, &SyncCommand::GetExistingIdsResponse)
 {
     // (slots declared last in the header, initialized last here too — matches
     // declaration order, avoids a -Wreorder warning)
@@ -393,9 +964,30 @@ void SyncCommand::GenerateOptions(WbxmlEncoder& encoder)
 {
     encoder.StartTag(EasTagCode::AirSync_Options);
 
-    // Filter type (how much history to sync)
-    if (m_filterType != Filter_All) {
-        encoder.TextInt(EasTagCode::AirSync_FilterType, static_cast<int>(m_filterType));
+    // Filter type (how much history to sync). The set of valid FilterType values
+    // is class-specific in EAS; sending one that is invalid for the collection's
+    // class makes Exchange reject the whole Sync with Status 4 (protocol error):
+    //   - Email:                 0-5 all valid
+    //   - Calendar:              only 0,4,5,6,7 (the day-granularity 1,2,3 are
+    //                            rejected). Future events sync regardless of the
+    //                            filter, so mapping an invalid value to "all" is
+    //                            safe.
+    //   - Contacts/Tasks/Notes:  filtering is unsupported; ANY non-zero FilterType
+    //                            is rejected.
+    // Compute an effective filter that is legal for this collection's class.
+    FilterType effFilter = m_filterType;
+    if (m_collectionClass == "Contacts" || m_collectionClass == "Tasks" ||
+        m_collectionClass == "Notes") {
+        effFilter = Filter_All;
+    } else if (m_collectionClass == "Calendar") {
+        if (effFilter == Filter_1Day || effFilter == Filter_3Days ||
+            effFilter == Filter_1Week) {
+            effFilter = Filter_All;
+        }
+    }
+
+    if (effFilter != Filter_All) {
+        encoder.TextInt(EasTagCode::AirSync_FilterType, static_cast<int>(effFilter));
     }
 
     // Body preference (protocol 12.0+)
@@ -587,6 +1179,37 @@ void SyncCommand::ProcessSyncResponse()
     Complete();
 }
 
+SyncCommand::FilterType SyncCommand::FilterTypeForDays(int days)
+{
+    // days == 0 is the "All / forever" option (AccountPreferences.LOOKBACK_FOREVER),
+    // not zero days. Otherwise snap to the nearest EAS window at or above the
+    // requested days so the user never sees less mail than they asked for.
+    if (days <= 0)  return Filter_All;
+    if (days <= 1)  return Filter_1Day;
+    if (days <= 3)  return Filter_3Days;
+    if (days <= 7)  return Filter_1Week;
+    if (days <= 14) return Filter_2Weeks;
+    if (days <= 31) return Filter_1Month;
+    if (days <= 93) return Filter_3Months;
+    return Filter_6Months;
+}
+
+const MojChar* SyncCommand::CollectionKind() const
+{
+    if (m_collectionClass == "Email") {
+        return "com.palm.email.eas:1";
+    } else if (m_collectionClass == "Calendar") {
+        // Must match the subkind BuildDbObject writes (EasEventAdapter), whose
+        // EventByServer index is [folderId, serverId] — the dedup/delete keys.
+        return "com.palm.calendarevent.eas:1";
+    } else if (m_collectionClass == "Contacts") {
+        return "com.palm.contact.eas:1";
+    } else if (m_collectionClass == "Tasks") {
+        return "com.palm.task:1";
+    }
+    return NULL;  // unmapped class (e.g. Notes) — not stored / not deduped
+}
+
 void SyncCommand::SaveItemsToDatabase()
 {
     DatabaseInterface* db = GetClient().GetDatabaseInterface().get();
@@ -594,35 +1217,162 @@ void SyncCommand::SaveItemsToDatabase()
         return;
     }
 
+    const bool haveUpserts = !m_serverAdds.empty() || !m_serverChanges.empty();
+    const MojChar* kind = CollectionKind();
+
+    // Resolve the collection's container BEFORE dedup. Two reasons: every task/event
+    // upsert must carry its taskListId/calendarId (a missing one hides the item from
+    // the Tasks/Calendar app), and the Tasks dedup is scoped by taskListId — which
+    // we only know after the task list is resolved.
+    //
+    // Tasks (com.palm.task:1) carry a required taskListId. Resolve the account's
+    // single EAS task list once (find, else create); the response handlers re-enter
+    // SaveItemsToDatabase() with m_taskListId set.
+    if (m_collectionClass == "Tasks" && haveUpserts && !m_taskListResolved) {
+        MojErr err = db->GetTaskList(m_getTaskListSlot, GetClient().GetAccountId());
+        if (err != MojErrNone) {
+            MojLogError(s_log, "GetTaskList failed to issue request: %d", (int)err);
+            m_taskListResolved = true;  // give up resolving; store will log any failure
+        } else {
+            return;  // resume in GetTaskListResponse()
+        }
+    }
+
+    // Calendar events need a calendarId pointing at a com.palm.calendar record.
+    // Resolve the account's single EAS calendar once (find, else create); the
+    // response handlers re-enter SaveItemsToDatabase() with m_calendarId set.
+    if (m_collectionClass == "Calendar" && haveUpserts && !m_calendarResolved) {
+        if (GetClient().HasCachedCalendarId()) {
+            // Another window already resolved it this session — reuse, no DB round
+            // trip and no chance of creating a second calendar.
+            m_calendarId = GetClient().CachedCalendarId();
+            m_calendarResolved = true;
+        } else {
+            MojErr err = db->GetCalendar(m_getCalendarSlot, GetClient().GetAccountId());
+            if (err != MojErrNone) {
+                MojLogError(s_log, "GetCalendar failed to issue request: %d", (int)err);
+                m_calendarResolved = true;  // give up resolving; events still store
+            } else {
+                return;  // resume in GetCalendarResponse()
+            }
+        }
+    }
+
+    // Dedup: before the first store, map this collection's existing serverId -> _id
+    // so a re-synced Add or a server <Change> updates the existing row (merge)
+    // instead of inserting a duplicate (blind put). Without this, routine pushes and
+    // any re-prime multiply every item. Scope is kind-specific: Tasks must use their
+    // taskListId (com.palm.task:1 indexes neither folderId nor serverId), everything
+    // else uses folderId. Resolved once; GetExistingIdsResponse pages through the
+    // collection (db8 caps a find at 500) filling m_existingIds, then re-enters here.
+    if (haveUpserts && kind != NULL && !m_existingIdsResolved) {
+        const MojChar* scopeProp = _T("folderId");
+        MojObject scopeValue = m_folderId;
+        if (m_collectionClass == "Tasks") {
+            scopeProp = _T("taskListId");
+            scopeValue = m_taskListId;
+        }
+        if (scopeValue.undefined()) {
+            // No scope (e.g. the task list never resolved) — skip dedup rather than
+            // run an unscoped query that would match the whole kind.
+            m_existingIdsResolved = true;
+        } else {
+            MojErr err = db->GetItemsByServerIds(m_getExistingIdsSlot, scopeProp,
+                                                 scopeValue, kind, m_existingIdsPage);
+            if (err != MojErrNone) {
+                MojLogError(s_log, "GetItemsByServerIds failed to issue request: %d", (int)err);
+                m_existingIdsResolved = true;  // fall through to plain put; dedup skipped
+            } else {
+                return;  // resume in GetExistingIdsResponse()
+            }
+        }
+    }
+
     std::vector<MojObject> upserts;
     upserts.reserve(m_serverAdds.size() + m_serverChanges.size());
     upserts.insert(upserts.end(), m_serverAdds.begin(), m_serverAdds.end());
     upserts.insert(upserts.end(), m_serverChanges.begin(), m_serverChanges.end());
 
-    if (!upserts.empty()) {
-        MojErr err = db->PutItems(m_putItemsSlot, upserts);
+    // Stamp the resolved task list onto every task so it satisfies the
+    // com.palm.task:1 required-property schema.
+    if (m_collectionClass == "Tasks" && !m_taskListId.undefined()) {
+        for (size_t i = 0; i < upserts.size(); ++i) {
+            upserts[i].put("taskListId", m_taskListId);
+        }
+    }
+    // Stamp the resolved calendar onto every event, or the Calendar app has no
+    // calendar to show it under and the event stays invisible.
+    if (m_collectionClass == "Calendar" && !m_calendarId.undefined()) {
+        for (size_t i = 0; i < upserts.size(); ++i) {
+            upserts[i].put("calendarId", m_calendarId);
+        }
+    }
+    // Split the batch by whether the serverId already exists in this folder
+    // (m_existingIds, resolved above): existing -> merge (update in place, which
+    // preserves db fields a partial <Change> omits, e.g. body/subject on a
+    // read-flag flip); new -> put (create). This is what stops a re-synced Add or
+    // a server <Change> from inserting a duplicate row. An unmapped class has no
+    // dedup map, so everything falls through to a plain create as before.
+    std::vector<MojObject> creates;
+    std::vector<MojObject> merges;
+    creates.reserve(upserts.size());
+    for (size_t i = 0; i < upserts.size(); ++i) {
+        MojString serverId;
+        bool found = false;
+        if (upserts[i].get("serverId", serverId, found) == MojErrNone && found) {
+            std::map<std::string, MojObject>::const_iterator it =
+                m_existingIds.find(std::string(serverId.data()));
+            if (it != m_existingIds.end()) {
+                upserts[i].put("_id", it->second);
+                merges.push_back(upserts[i]);
+                continue;
+            }
+        }
+        creates.push_back(upserts[i]);
+    }
+    if (!creates.empty()) {
+        MojErr err = db->PutItems(m_putItemsSlot, creates);
         if (err != MojErrNone) {
             MojLogError(s_log, "PutItems failed to issue request: %d", (int)err);
         }
     }
+    if (!merges.empty()) {
+        MojErr err = db->MergeItems(m_mergeItemsSlot, merges);
+        if (err != MojErrNone) {
+            MojLogError(s_log, "MergeItems failed to issue request: %d", (int)err);
+        }
+    }
 
     if (!m_serverDeletes.empty()) {
-        // Only Email collections are wired to a kind right now — see
-        // BuildDbObject()'s comment. Non-Email deletes are skipped rather than
-        // deleted against the wrong kind.
-        if (m_collectionClass == "Email") {
+        // Delete against the kind matching this collection class (see
+        // BuildDbObject()). An unmapped class (e.g. Notes) has no kind, so its
+        // deletes are skipped rather than run against the wrong kind.
+        if (kind) {
             MojErr err = db->DeleteItemsByServerIds(m_deleteItemsSlot, m_folderId,
-                                                    m_serverDeletes, "com.palm.email.eas:1");
+                                                    m_serverDeletes, kind);
             if (err != MojErrNone) {
                 MojLogError(s_log, "DeleteItemsByServerIds failed to issue request: %d", (int)err);
             }
+        }
+    }
+
+    // Persist the advanced syncKey onto the folder record. Without this the key
+    // lives only in memory (EasClient::SyncComplete) and every service restart
+    // reloads the folder with an empty key, re-priming from scratch and
+    // duplicating every item. Issued alongside the PutItems above: both pending
+    // async requests keep this command alive until their callbacks fire (the
+    // same reason the item put safely outlives ProcessSyncResponse's Complete()).
+    // Only a real, non-initial key is worth storing.
+    if (!m_syncKey.empty() && m_syncKey != "0") {
+        MojErr err = db->UpdateFolderSyncKey(m_updateFolderSyncKeySlot, m_folderId, m_syncKey);
+        if (err != MojErrNone) {
+            MojLogError(s_log, "UpdateFolderSyncKey failed to issue request: %d", (int)err);
         }
     }
 }
 
 MojErr SyncCommand::PutItemsResponse(MojObject& response, MojErr errCode)
 {
-    (void)response;
     if (errCode != MojErrNone) {
         MojLogError(s_log, "PutItems failed: %d", (int)errCode);
     } else {
@@ -639,5 +1389,216 @@ MojErr SyncCommand::DeleteItemsResponse(MojObject& response, MojErr errCode)
     } else {
         MojLogDebug(s_log, "Items deleted from database");
     }
+    return MojErrNone;
+}
+
+MojErr SyncCommand::UpdateFolderSyncKeyResponse(MojObject& response, MojErr errCode)
+{
+    (void)response;
+    if (errCode != MojErrNone) {
+        MojLogError(s_log, "UpdateFolderSyncKey failed: %d", (int)errCode);
+    } else {
+        MojLogDebug(s_log, "Folder syncKey persisted");
+    }
+    return MojErrNone;
+}
+
+// Find query on the account's EAS task list. If one exists, cache its _id and
+// resume the store; otherwise create one (CreateTaskListResponse resumes).
+MojErr SyncCommand::GetTaskListResponse(MojObject& response, MojErr errCode)
+{
+    if (errCode != MojErrNone) {
+        MojLogError(s_log, "GetTaskList failed: %d", (int)errCode);
+        m_taskListResolved = true;  // store anyway; a failure will be logged
+        SaveItemsToDatabase();
+        return MojErrNone;
+    }
+
+    MojObject results;
+    MojObject first;
+    if (response.get("results", results) && results.at(0, first)) {
+        MojObject id;
+        if (first.get("_id", id)) {
+            m_taskListId = id;
+        }
+        m_taskListResolved = true;
+        MojLogInfo(s_log, "Using existing EAS task list for Tasks sync");
+        SaveItemsToDatabase();
+        return MojErrNone;
+    }
+
+    // No task list yet — create one for this account.
+    DatabaseInterface* db = GetClient().GetDatabaseInterface().get();
+    if (!db) {
+        m_taskListResolved = true;
+        return MojErrNone;
+    }
+
+    MojObject taskList;
+    taskList.putString("_kind", "com.palm.tasklist.eas:1");
+    taskList.putString("name", "Tasks");
+    taskList.put("accountId", GetClient().GetAccountId());
+
+    std::vector<MojObject> items;
+    items.push_back(taskList);
+    MojErr err = db->PutItems(m_createTaskListSlot, items);
+    if (err != MojErrNone) {
+        MojLogError(s_log, "Create task list failed to issue request: %d", (int)err);
+        m_taskListResolved = true;
+        SaveItemsToDatabase();
+    }
+    return MojErrNone;
+}
+
+MojErr SyncCommand::CreateTaskListResponse(MojObject& response, MojErr errCode)
+{
+    if (errCode != MojErrNone) {
+        MojLogError(s_log, "Create task list failed: %d", (int)errCode);
+    } else {
+        // db8 put returns results[].id (not _id).
+        MojObject results;
+        MojObject first;
+        if (response.get("results", results) && results.at(0, first)) {
+            MojObject id;
+            if (first.get("id", id)) {
+                m_taskListId = id;
+                MojLogInfo(s_log, "Created EAS task list for Tasks sync");
+            }
+        }
+    }
+    m_taskListResolved = true;
+    SaveItemsToDatabase();
+    return MojErrNone;
+}
+
+// Find query on the account's EAS calendar. If one exists, cache its _id and
+// resume the store; otherwise create one (CreateCalendarResponse resumes).
+MojErr SyncCommand::GetCalendarResponse(MojObject& response, MojErr errCode)
+{
+    if (errCode != MojErrNone) {
+        MojLogError(s_log, "GetCalendar failed: %d", (int)errCode);
+        m_calendarResolved = true;  // store anyway; events just won't be visible
+        SaveItemsToDatabase();
+        return MojErrNone;
+    }
+
+    MojObject results;
+    MojObject first;
+    if (response.get("results", results) && results.at(0, first)) {
+        MojObject id;
+        if (first.get("_id", id)) {
+            m_calendarId = id;
+            GetClient().SetCachedCalendarId(id);
+        }
+        m_calendarResolved = true;
+        MojLogInfo(s_log, "Using existing EAS calendar for Calendar sync");
+        SaveItemsToDatabase();
+        return MojErrNone;
+    }
+
+    // No calendar yet — create one for this account.
+    DatabaseInterface* db = GetClient().GetDatabaseInterface().get();
+    if (!db) {
+        m_calendarResolved = true;
+        return MojErrNone;
+    }
+
+    MojObject calendar;
+    calendar.putString("_kind", "com.palm.calendar.eas:1");
+    calendar.putString("name", "Exchange");
+    calendar.put("accountId", GetClient().GetAccountId());
+    // The Calendar app only renders events from a calendar flagged visible, and
+    // expects a colour; without these the calendar (and all its events) stay hidden.
+    calendar.putBool("visible", true);
+    calendar.putString("color", "blue");
+    calendar.putBool("excludeFromAll", false);
+    calendar.putBool("isReadOnly", false);
+
+    std::vector<MojObject> items;
+    items.push_back(calendar);
+    MojErr err = db->PutItems(m_createCalendarSlot, items);
+    if (err != MojErrNone) {
+        MojLogError(s_log, "Create calendar failed to issue request: %d", (int)err);
+        m_calendarResolved = true;
+        SaveItemsToDatabase();
+    }
+    return MojErrNone;
+}
+
+MojErr SyncCommand::CreateCalendarResponse(MojObject& response, MojErr errCode)
+{
+    if (errCode != MojErrNone) {
+        MojLogError(s_log, "Create calendar failed: %d", (int)errCode);
+    } else {
+        // db8 put returns results[].id (not _id).
+        MojObject results;
+        MojObject first;
+        if (response.get("results", results) && results.at(0, first)) {
+            MojObject id;
+            if (first.get("id", id)) {
+                m_calendarId = id;
+                GetClient().SetCachedCalendarId(id);
+                MojLogInfo(s_log, "Created EAS calendar for Calendar sync");
+            }
+        }
+    }
+    m_calendarResolved = true;
+    SaveItemsToDatabase();
+    return MojErrNone;
+}
+
+// Dedup lookup result: map each existing record's serverId -> _id (accumulating
+// across pages, since db8 caps a find at 500 rows), then re-enter the store so
+// matching upserts are merged in place instead of duplicated.
+MojErr SyncCommand::GetExistingIdsResponse(MojObject& response, MojErr errCode)
+{
+    if (errCode != MojErrNone) {
+        // Non-fatal: without the map every item is created (pre-fix behaviour).
+        MojLogError(s_log, "GetItemsByServerIds failed: %d", (int)errCode);
+        m_existingIdsResolved = true;
+        SaveItemsToDatabase();
+        return MojErrNone;
+    }
+
+    MojObject results;
+    if (response.get("results", results)) {
+        MojObject::ConstArrayIterator it = results.arrayBegin();
+        for (; it != results.arrayEnd(); ++it) {
+            MojObject id;
+            MojString serverId;
+            bool haveSid = false;
+            if (it->get("_id", id) &&
+                it->get("serverId", serverId, haveSid) == MojErrNone && haveSid) {
+                m_existingIds[std::string(serverId.data())] = id;
+            }
+        }
+    }
+
+    // More than one page of items? Fetch the next before deciding anything, or a
+    // re-synced item beyond row 500 would be treated as new and duplicated. Use the
+    // same kind-aware scope as the initial query (taskListId for Tasks, else folderId).
+    if (DatabaseAdapter::GetNextPage(response, m_existingIdsPage)) {
+        DatabaseInterface* db = GetClient().GetDatabaseInterface().get();
+        if (db) {
+            const MojChar* scopeProp = _T("folderId");
+            MojObject scopeValue = m_folderId;
+            if (m_collectionClass == "Tasks") {
+                scopeProp = _T("taskListId");
+                scopeValue = m_taskListId;
+            }
+            MojErr err = db->GetItemsByServerIds(m_getExistingIdsSlot, scopeProp,
+                                                 scopeValue, CollectionKind(), m_existingIdsPage);
+            if (err == MojErrNone) {
+                return MojErrNone;  // resume here with the next page
+            }
+            MojLogError(s_log, "GetItemsByServerIds (next page) failed: %d", (int)err);
+        }
+        // fall through and store with whatever we gathered
+    }
+
+    MojLogInfo(s_log, "Dedup: %zu existing items mapped by serverId in this collection",
+               m_existingIds.size());
+    m_existingIdsResolved = true;
+    SaveItemsToDatabase();
     return MojErrNone;
 }

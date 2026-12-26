@@ -86,6 +86,9 @@ endif()
 # Source files
 aux_source_directory(src/activity activity_files)
 aux_source_directory(src/client client_files)
+# All command implementations (SyncCommand, FolderSyncCommand, GalSearchCommand, ...)
+# are collected here automatically — add new src/commands/*.cpp files to this dir and
+# they are compiled via ${commands_files} below; no explicit add_executable entry needed.
 aux_source_directory(src/commands commands_files)
 aux_source_directory(src/data data_files)
 aux_source_directory(src/exceptions exceptions_files)

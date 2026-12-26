@@ -194,6 +194,208 @@ const char* GetTagName(EasTag id)
                 case 0x0C: return "Move_DstMsgId";
             }
             break;
+
+        case CodePage_MeetingResponse:
+            switch (tag) {
+                case 0x05: return "MeetingResponse_CalendarId";
+                case 0x06: return "MeetingResponse_CollectionId";
+                case 0x07: return "MeetingResponse_MeetingResponse";
+                case 0x08: return "MeetingResponse_RequestId";
+                case 0x09: return "MeetingResponse_Request";
+                case 0x0A: return "MeetingResponse_Result";
+                case 0x0B: return "MeetingResponse_Status";
+                case 0x0C: return "MeetingResponse_UserResponse";
+                case 0x0E: return "MeetingResponse_InstanceId";
+            }
+            break;
+
+        case CodePage_ComposeMail:
+            switch (tag) {
+                case 0x05: return "ComposeMail_SendMail";
+                case 0x06: return "ComposeMail_SmartForward";
+                case 0x07: return "ComposeMail_SmartReply";
+                case 0x08: return "ComposeMail_SaveInSentItems";
+                case 0x09: return "ComposeMail_ReplaceMime";
+                case 0x0B: return "ComposeMail_Source";
+                case 0x0C: return "ComposeMail_FolderId";
+                case 0x0D: return "ComposeMail_ItemId";
+                case 0x0E: return "ComposeMail_LongId";
+                case 0x0F: return "ComposeMail_InstanceId";
+                case 0x10: return "ComposeMail_Mime";
+                case 0x11: return "ComposeMail_ClientId";
+                case 0x12: return "ComposeMail_Status";
+                case 0x13: return "ComposeMail_AccountId";
+            }
+            break;
+
+        case CodePage_Search:
+            switch (tag) {
+                case 0x05: return "Search_Search";
+                case 0x06: return "Search_Stores";
+                case 0x07: return "Search_Store";
+                case 0x08: return "Search_Name";
+                case 0x09: return "Search_Query";
+                case 0x0A: return "Search_Options";
+                case 0x0B: return "Search_Range";
+                case 0x0C: return "Search_Status";
+                case 0x0D: return "Search_Response";
+                case 0x0E: return "Search_Result";
+                case 0x0F: return "Search_Properties";
+                case 0x10: return "Search_Total";
+            }
+            break;
+
+        case CodePage_GAL:
+            switch (tag) {
+                case 0x05: return "GAL_DisplayName";
+                case 0x06: return "GAL_Phone";
+                case 0x07: return "GAL_Office";
+                case 0x08: return "GAL_Title";
+                case 0x09: return "GAL_Company";
+                case 0x0A: return "GAL_Alias";
+                case 0x0B: return "GAL_FirstName";
+                case 0x0C: return "GAL_LastName";
+                case 0x0D: return "GAL_HomePhone";
+                case 0x0E: return "GAL_MobilePhone";
+                case 0x0F: return "GAL_EmailAddress";
+                case 0x10: return "GAL_Picture";
+                case 0x11: return "GAL_Status";
+                case 0x12: return "GAL_Data";
+            }
+            break;
+
+        case CodePage_Calendar:
+            switch (tag) {
+                case 0x05: return "Calendar_TimeZone";
+                case 0x06: return "Calendar_AllDayEvent";
+                case 0x07: return "Calendar_Attendees";
+                case 0x08: return "Calendar_Attendee";
+                case 0x09: return "Calendar_AttendeeEmail";
+                case 0x0A: return "Calendar_AttendeeName";
+                case 0x0B: return "Calendar_Body";
+                case 0x0D: return "Calendar_BusyStatus";
+                case 0x0E: return "Calendar_Categories";
+                case 0x0F: return "Calendar_Category";
+                case 0x11: return "Calendar_DtStamp";
+                case 0x12: return "Calendar_EndTime";
+                case 0x13: return "Calendar_Exception";
+                case 0x14: return "Calendar_Exceptions";
+                case 0x15: return "Calendar_ExceptionIsDeleted";
+                case 0x16: return "Calendar_ExceptionStartTime";
+                case 0x17: return "Calendar_Location";
+                case 0x18: return "Calendar_MeetingStatus";
+                case 0x19: return "Calendar_OrganizerEmail";
+                case 0x1A: return "Calendar_OrganizerName";
+                case 0x1B: return "Calendar_Recurrence";
+                case 0x1C: return "Calendar_RecurrenceType";
+                case 0x1D: return "Calendar_RecurrenceUntil";
+                case 0x1E: return "Calendar_RecurrenceOccurrences";
+                case 0x1F: return "Calendar_RecurrenceInterval";
+                case 0x20: return "Calendar_RecurrenceDayOfWeek";
+                case 0x21: return "Calendar_RecurrenceDayOfMonth";
+                case 0x22: return "Calendar_RecurrenceWeekOfMonth";
+                case 0x23: return "Calendar_RecurrenceMonthOfYear";
+                case 0x24: return "Calendar_Reminder";
+                case 0x25: return "Calendar_Sensitivity";
+                case 0x26: return "Calendar_Subject";
+                case 0x27: return "Calendar_StartTime";
+                case 0x28: return "Calendar_UID";
+                case 0x29: return "Calendar_AttendeeStatus";
+                case 0x2A: return "Calendar_AttendeeType";
+            }
+            break;
+
+        case CodePage_Contacts:
+            switch (tag) {
+                case 0x05: return "Contacts_Anniversary";
+                case 0x06: return "Contacts_AssistantName";
+                case 0x07: return "Contacts_AssistantPhoneNumber";
+                case 0x08: return "Contacts_Birthday";
+                case 0x09: return "Contacts_Body";
+                case 0x0C: return "Contacts_Business2PhoneNumber";
+                case 0x0D: return "Contacts_BusinessCity";
+                case 0x0E: return "Contacts_BusinessCountry";
+                case 0x0F: return "Contacts_BusinessPostalCode";
+                case 0x10: return "Contacts_BusinessState";
+                case 0x11: return "Contacts_BusinessStreet";
+                case 0x12: return "Contacts_BusinessFaxNumber";
+                case 0x13: return "Contacts_BusinessPhoneNumber";
+                case 0x14: return "Contacts_CarPhoneNumber";
+                case 0x15: return "Contacts_Categories";
+                case 0x16: return "Contacts_Category";
+                case 0x17: return "Contacts_Children";
+                case 0x18: return "Contacts_Child";
+                case 0x19: return "Contacts_CompanyName";
+                case 0x1A: return "Contacts_Department";
+                case 0x1B: return "Contacts_Email1Address";
+                case 0x1C: return "Contacts_Email2Address";
+                case 0x1D: return "Contacts_Email3Address";
+                case 0x1E: return "Contacts_FileAs";
+                case 0x1F: return "Contacts_FirstName";
+                case 0x20: return "Contacts_Home2PhoneNumber";
+                case 0x21: return "Contacts_HomeCity";
+                case 0x22: return "Contacts_HomeCountry";
+                case 0x23: return "Contacts_HomePostalCode";
+                case 0x24: return "Contacts_HomeState";
+                case 0x25: return "Contacts_HomeStreet";
+                case 0x26: return "Contacts_HomeFaxNumber";
+                case 0x27: return "Contacts_HomePhoneNumber";
+                case 0x28: return "Contacts_JobTitle";
+                case 0x29: return "Contacts_LastName";
+                case 0x2A: return "Contacts_MiddleName";
+                case 0x2B: return "Contacts_MobilePhoneNumber";
+                case 0x2C: return "Contacts_OfficeLocation";
+                case 0x2D: return "Contacts_OtherCity";
+                case 0x2E: return "Contacts_OtherCountry";
+                case 0x2F: return "Contacts_OtherPostalCode";
+                case 0x30: return "Contacts_OtherState";
+                case 0x31: return "Contacts_OtherStreet";
+                case 0x32: return "Contacts_PagerNumber";
+                case 0x33: return "Contacts_RadioPhoneNumber";
+                case 0x34: return "Contacts_Spouse";
+                case 0x35: return "Contacts_Suffix";
+                case 0x36: return "Contacts_Title";
+                case 0x37: return "Contacts_WebPage";
+                case 0x38: return "Contacts_YomiCompanyName";
+                case 0x39: return "Contacts_YomiFirstName";
+                case 0x3A: return "Contacts_YomiLastName";
+                case 0x3C: return "Contacts_Picture";
+            }
+            break;
+
+        case CodePage_Contacts2:
+            switch (tag) {
+                case 0x05: return "Contacts2_CustomerId";
+                case 0x06: return "Contacts2_GovernmentId";
+                case 0x07: return "Contacts2_IMAddress";
+                case 0x08: return "Contacts2_IMAddress2";
+                case 0x09: return "Contacts2_IMAddress3";
+                case 0x0A: return "Contacts2_ManagerName";
+                case 0x0B: return "Contacts2_CompanyMainPhone";
+                case 0x0C: return "Contacts2_AccountName";
+                case 0x0D: return "Contacts2_NickName";
+                case 0x0E: return "Contacts2_MMS";
+            }
+            break;
+
+        case CodePage_Tasks:
+            switch (tag) {
+                case 0x05: return "Tasks_Body";
+                case 0x08: return "Tasks_Categories";
+                case 0x09: return "Tasks_Category";
+                case 0x0A: return "Tasks_Complete";
+                case 0x0B: return "Tasks_DateCompleted";
+                case 0x0C: return "Tasks_DueDate";
+                case 0x0D: return "Tasks_UtcDueDate";
+                case 0x0E: return "Tasks_Importance";
+                case 0x1B: return "Tasks_ReminderSet";
+                case 0x1C: return "Tasks_ReminderTime";
+                case 0x1D: return "Tasks_Sensitivity";
+                case 0x1E: return "Tasks_StartDate";
+                case 0x1F: return "Tasks_UtcStartDate";
+                case 0x20: return "Tasks_Subject";
+            }
+            break;
     }
 
     // Unknown tag

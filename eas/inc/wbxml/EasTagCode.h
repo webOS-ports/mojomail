@@ -324,6 +324,239 @@ namespace EasTagCode {
     };
 
     // ========================================================================
+    // MeetingResponse Tags (Code Page 0x08)
+    // Token values from [MS-ASWBXML] code page 8 (MeetingResponse). Used by
+    // MeetingResponseCommand to accept/tentative/decline a meeting request.
+    // ========================================================================
+
+    enum {
+        MeetingResponse_CalendarId      = 0x0805,
+        MeetingResponse_CollectionId    = 0x0806,
+        MeetingResponse_MeetingResponse = 0x0807,
+        MeetingResponse_RequestId       = 0x0808,
+        MeetingResponse_Request         = 0x0809,
+        MeetingResponse_Result          = 0x080A,
+        MeetingResponse_Status          = 0x080B,
+        MeetingResponse_UserResponse    = 0x080C,
+        MeetingResponse_InstanceId      = 0x080E
+    };
+
+    // ========================================================================
+    // ComposeMail Tags (Code Page 0x15) - EAS 14.0+
+    // Token values from [MS-ASWBXML] code page 21 (ComposeMail). In protocol
+    // 14.0 and later the SendMail/SmartForward/SmartReply commands are WBXML
+    // (this code page); in 12.x and earlier they POST the raw MIME as the body.
+    // ========================================================================
+
+    enum {
+        ComposeMail_SendMail        = 0x1505,
+        ComposeMail_SmartForward    = 0x1506,
+        ComposeMail_SmartReply      = 0x1507,
+        ComposeMail_SaveInSentItems = 0x1508,
+        ComposeMail_ReplaceMime     = 0x1509,
+        ComposeMail_Source          = 0x150B,
+        ComposeMail_FolderId        = 0x150C,
+        ComposeMail_ItemId          = 0x150D,
+        ComposeMail_LongId          = 0x150E,
+        ComposeMail_InstanceId      = 0x150F,
+        ComposeMail_Mime            = 0x1510,
+        ComposeMail_ClientId        = 0x1511,
+        ComposeMail_Status          = 0x1512,
+        ComposeMail_AccountId       = 0x1513
+    };
+
+    // Search Tags (Code Page 0x0F)
+    // Token values from [MS-ASWBXML] code page 15 (Search); cross-checked against
+    // the original webOS EasGalSearch binary (Search=0xF05, Store=0xF07, Name=0xF08,
+    // Query=0xF09, Options=0xF0A, Range=0xF0B, Status=0xF0C, Result=0xF0E, Total=0xF10).
+    // ========================================================================
+
+    enum {
+        Search_Search          = 0x0F05,
+        Search_Stores          = 0x0F06,
+        Search_Store           = 0x0F07,
+        Search_Name            = 0x0F08,
+        Search_Query           = 0x0F09,
+        Search_Options         = 0x0F0A,
+        Search_Range           = 0x0F0B,
+        Search_Status          = 0x0F0C,
+        Search_Response        = 0x0F0D,
+        Search_Result          = 0x0F0E,
+        Search_Properties      = 0x0F0F,
+        Search_Total           = 0x0F10
+    };
+
+    // ========================================================================
+    // GAL Tags (Code Page 0x10) - Global Address List
+    // Token values from [MS-ASWBXML] code page 16 (GAL); cross-checked against the
+    // original webOS EasGalSearchParser (DisplayName=0x1005, Phone=0x1006,
+    // Office=0x1007, Title=0x1008, Company=0x1009, Alias=0x100A, FirstName=0x100B,
+    // LastName=0x100C, HomePhone=0x100D, MobilePhone=0x100E, EmailAddress=0x100F).
+    // ========================================================================
+
+    enum {
+        GAL_DisplayName        = 0x1005,
+        GAL_Phone              = 0x1006,
+        GAL_Office             = 0x1007,
+        GAL_Title              = 0x1008,
+        GAL_Company            = 0x1009,
+        GAL_Alias              = 0x100A,
+        GAL_FirstName          = 0x100B,
+        GAL_LastName           = 0x100C,
+        GAL_HomePhone          = 0x100D,
+        GAL_MobilePhone        = 0x100E,
+        GAL_EmailAddress       = 0x100F,
+        GAL_Picture            = 0x1010,
+        GAL_Status             = 0x1011,
+        GAL_Data               = 0x1012
+    };
+
+    // Calendar Tags (Code Page 0x04) - [MS-ASCAL] / [MS-ASWBXML] code page 4
+    // Token values cross-checked against the original webOS binary
+    // (EasEventSyncParser::ParseEventFields / ParseAttendees). Note that
+    // Reminder occupies 0x24, shifting StartTime to 0x27 and UID to 0x28.
+    // ========================================================================
+
+    enum {
+        Calendar_TimeZone               = 0x0405,
+        Calendar_AllDayEvent            = 0x0406,
+        Calendar_Attendees              = 0x0407,
+        Calendar_Attendee               = 0x0408,
+        Calendar_AttendeeEmail          = 0x0409,
+        Calendar_AttendeeName           = 0x040A,
+        Calendar_Body                   = 0x040B,  // 2.5 legacy body
+        Calendar_BusyStatus             = 0x040D,
+        Calendar_Categories             = 0x040E,
+        Calendar_Category               = 0x040F,
+        Calendar_DtStamp                = 0x0411,
+        Calendar_EndTime                = 0x0412,
+        Calendar_Exception              = 0x0413,
+        Calendar_Exceptions             = 0x0414,
+        Calendar_ExceptionIsDeleted     = 0x0415,
+        Calendar_ExceptionStartTime     = 0x0416,
+        Calendar_Location               = 0x0417,
+        Calendar_MeetingStatus          = 0x0418,
+        Calendar_OrganizerEmail         = 0x0419,
+        Calendar_OrganizerName          = 0x041A,
+        Calendar_Recurrence             = 0x041B,
+        Calendar_RecurrenceType         = 0x041C,
+        Calendar_RecurrenceUntil        = 0x041D,
+        Calendar_RecurrenceOccurrences  = 0x041E,
+        Calendar_RecurrenceInterval     = 0x041F,
+        Calendar_RecurrenceDayOfWeek    = 0x0420,
+        Calendar_RecurrenceDayOfMonth   = 0x0421,
+        Calendar_RecurrenceWeekOfMonth  = 0x0422,
+        Calendar_RecurrenceMonthOfYear  = 0x0423,
+        Calendar_Reminder               = 0x0424,
+        Calendar_Sensitivity            = 0x0425,
+        Calendar_Subject                = 0x0426,
+        Calendar_StartTime              = 0x0427,
+        Calendar_UID                    = 0x0428,
+        Calendar_AttendeeStatus         = 0x0429,
+        Calendar_AttendeeType           = 0x042A
+    };
+
+    // ========================================================================
+    // Contacts Tags (Code Page 0x01) - [MS-ASCNTC] / [MS-ASWBXML] code page 1
+    // Token values cross-checked against EasContactSyncParser::ParseContactFields.
+    // ========================================================================
+
+    enum {
+        Contacts_Anniversary            = 0x0105,
+        Contacts_AssistantName          = 0x0106,
+        Contacts_AssistantPhoneNumber   = 0x0107,
+        Contacts_Birthday               = 0x0108,
+        Contacts_Body                   = 0x0109,  // 2.5 legacy body
+        Contacts_Business2PhoneNumber   = 0x010C,
+        Contacts_BusinessCity           = 0x010D,
+        Contacts_BusinessCountry        = 0x010E,
+        Contacts_BusinessPostalCode     = 0x010F,
+        Contacts_BusinessState          = 0x0110,
+        Contacts_BusinessStreet         = 0x0111,
+        Contacts_BusinessFaxNumber      = 0x0112,
+        Contacts_BusinessPhoneNumber    = 0x0113,
+        Contacts_CarPhoneNumber         = 0x0114,
+        Contacts_Categories             = 0x0115,
+        Contacts_Category               = 0x0116,
+        Contacts_Children               = 0x0117,
+        Contacts_Child                  = 0x0118,
+        Contacts_CompanyName            = 0x0119,
+        Contacts_Department             = 0x011A,
+        Contacts_Email1Address          = 0x011B,
+        Contacts_Email2Address          = 0x011C,
+        Contacts_Email3Address          = 0x011D,
+        Contacts_FileAs                 = 0x011E,
+        Contacts_FirstName              = 0x011F,
+        Contacts_Home2PhoneNumber       = 0x0120,
+        Contacts_HomeCity               = 0x0121,
+        Contacts_HomeCountry            = 0x0122,
+        Contacts_HomePostalCode         = 0x0123,
+        Contacts_HomeState              = 0x0124,
+        Contacts_HomeStreet             = 0x0125,
+        Contacts_HomeFaxNumber          = 0x0126,
+        Contacts_HomePhoneNumber        = 0x0127,
+        Contacts_JobTitle               = 0x0128,
+        Contacts_LastName               = 0x0129,
+        Contacts_MiddleName             = 0x012A,
+        Contacts_MobilePhoneNumber      = 0x012B,
+        Contacts_OfficeLocation         = 0x012C,
+        Contacts_OtherCity              = 0x012D,
+        Contacts_OtherCountry           = 0x012E,
+        Contacts_OtherPostalCode        = 0x012F,
+        Contacts_OtherState             = 0x0130,
+        Contacts_OtherStreet            = 0x0131,
+        Contacts_PagerNumber            = 0x0132,
+        Contacts_RadioPhoneNumber       = 0x0133,
+        Contacts_Spouse                 = 0x0134,
+        Contacts_Suffix                 = 0x0135,
+        Contacts_Title                  = 0x0136,
+        Contacts_WebPage                = 0x0137,
+        Contacts_YomiCompanyName        = 0x0138,
+        Contacts_YomiFirstName          = 0x0139,
+        Contacts_YomiLastName           = 0x013A,
+        Contacts_Picture                = 0x013C
+    };
+
+    // ========================================================================
+    // Contacts2 Tags (Code Page 0x0C) - [MS-ASCNTC] / [MS-ASWBXML] code page 12
+    // ========================================================================
+
+    enum {
+        Contacts2_CustomerId            = 0x0C05,
+        Contacts2_GovernmentId          = 0x0C06,
+        Contacts2_IMAddress             = 0x0C07,
+        Contacts2_IMAddress2            = 0x0C08,
+        Contacts2_IMAddress3            = 0x0C09,
+        Contacts2_ManagerName           = 0x0C0A,
+        Contacts2_CompanyMainPhone      = 0x0C0B,
+        Contacts2_AccountName           = 0x0C0C,
+        Contacts2_NickName              = 0x0C0D,
+        Contacts2_MMS                   = 0x0C0E
+    };
+
+    // ========================================================================
+    // Tasks Tags (Code Page 0x09) - [MS-ASTASK] / [MS-ASWBXML] code page 9
+    // Token values cross-checked against EasTaskSyncParser::ParseTaskFields.
+    // ========================================================================
+
+    enum {
+        Tasks_Body                      = 0x0905,  // 2.5 legacy body
+        Tasks_Categories                = 0x0908,
+        Tasks_Category                  = 0x0909,
+        Tasks_Complete                  = 0x090A,
+        Tasks_DateCompleted             = 0x090B,
+        Tasks_DueDate                   = 0x090C,
+        Tasks_UtcDueDate                = 0x090D,
+        Tasks_Importance                = 0x090E,
+        Tasks_ReminderSet               = 0x091B,
+        Tasks_ReminderTime              = 0x091C,
+        Tasks_Sensitivity               = 0x091D,
+        Tasks_StartDate                 = 0x091E,
+        Tasks_UtcStartDate              = 0x091F,
+        Tasks_Subject                   = 0x0920
+    };
+
+    // ========================================================================
     // Find Tags (Code Page 0x19) - EAS 16.0+
     // ========================================================================
 
@@ -347,6 +580,38 @@ namespace EasTagCode {
         Find_DisplayCc         = 0x1915,
         Find_DisplayBcc        = 0x1916,
         Find_GalSearchCriterion = 0x1917
+    };
+
+    // ========================================================================
+    // ItemOperations Tags (Code Page 0x14) - EAS 12.0+
+    //
+    // Token values from [MS-ASWBXML] code page 20 (ItemOperations). Cross-checked
+    // against the Z-Push wbxmldefs table and the ItemOperations request/response
+    // schema in [MS-ASCMD] 2.2.3.* (Fetch/Store/Properties/Data/Response/Status).
+    // ========================================================================
+
+    enum {
+        ItemOperations_ItemOperations      = 0x1405,
+        ItemOperations_Fetch               = 0x1406,
+        ItemOperations_Store               = 0x1407,
+        ItemOperations_Options             = 0x1408,
+        ItemOperations_Range               = 0x1409,
+        ItemOperations_Total               = 0x140A,
+        ItemOperations_Properties          = 0x140B,
+        ItemOperations_Data                = 0x140C,
+        ItemOperations_Status              = 0x140D,
+        ItemOperations_Response            = 0x140E,
+        ItemOperations_Version             = 0x140F,
+        ItemOperations_Schema              = 0x1410,
+        ItemOperations_Part                = 0x1411,
+        ItemOperations_EmptyFolderContents = 0x1412,
+        ItemOperations_DeleteSubFolders    = 0x1413,
+        ItemOperations_UserName            = 0x1414,   // 12.1+
+        ItemOperations_Password            = 0x1415,   // 12.1+
+        ItemOperations_Move                = 0x1416,   // 14.0+
+        ItemOperations_DstFldId            = 0x1417,   // 14.0+
+        ItemOperations_ConversationId      = 0x1418,   // 14.0+
+        ItemOperations_MoveAlways          = 0x1419    // 14.0+
     };
 
 } // namespace EasTagCode

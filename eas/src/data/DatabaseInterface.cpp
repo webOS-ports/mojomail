@@ -45,6 +45,88 @@ MojErr DatabaseInterface::SaveAccount(Signal::SlotRef slot, const MojObject& acc
     return m_dbClient.put(slot, &accountObj, &accountObj + 1);
 }
 
+MojErr DatabaseInterface::DeleteEmailsByFolderIds(Signal::SlotRef slot,
+                                                  const std::vector<MojObject>& folderIds)
+{
+    if (folderIds.empty()) {
+        return MojErrNone;
+    }
+
+    MojDbQuery query;
+    MojErr err = query.from("com.palm.email.eas:1");
+    MojErrCheck(err);
+
+    MojObject folderIdArray(MojObject::TypeArray);
+    for (size_t i = 0; i < folderIds.size(); ++i) {
+        err = folderIdArray.push(folderIds[i]);
+        MojErrCheck(err);
+    }
+    // folderId is the leading property of the email kind's indexes, so an
+    // array-valued equality ("folderId in [...]") is index-backed.
+    err = query.where("folderId", MojDbQuery::OpEq, folderIdArray);
+    MojErrCheck(err);
+
+    return m_dbClient.del(slot, query);
+}
+
+MojErr DatabaseInterface::GetFolders(Signal::SlotRef slot, const MojObject& accountId)
+{
+    MojDbQuery query;
+    MojErr err = query.from("com.palm.folder.eas:1");
+    MojErrCheck(err);
+    err = query.where("accountId", MojDbQuery::OpEq, accountId);
+    MojErrCheck(err);
+
+    return m_dbClient.find(slot, query);
+}
+
+MojErr DatabaseInterface::UpdateFolderSyncKey(Signal::SlotRef slot, const MojObject& folderId,
+                                              const std::string& syncKey)
+{
+    MojObject obj;
+    MojErr err = obj.put("_id", folderId);
+    MojErrCheck(err);
+    err = obj.putString("syncKey", syncKey.c_str());
+    MojErrCheck(err);
+
+    // merge (not put) so the folder's serverId/type/displayName/etc. survive.
+    return m_dbClient.merge(slot, &obj, &obj + 1);
+}
+
+MojErr DatabaseInterface::GetTaskList(Signal::SlotRef slot, const MojObject& accountId)
+{
+    MojDbQuery query;
+    MojErr err = query.from("com.palm.tasklist.eas:1");
+    MojErrCheck(err);
+    err = query.where("accountId", MojDbQuery::OpEq, accountId);
+    MojErrCheck(err);
+
+    return m_dbClient.find(slot, query);
+}
+
+MojErr DatabaseInterface::GetCalendar(Signal::SlotRef slot, const MojObject& accountId)
+{
+    MojDbQuery query;
+    MojErr err = query.from("com.palm.calendar.eas:1");
+    MojErrCheck(err);
+    err = query.where("accountId", MojDbQuery::OpEq, accountId);
+    MojErrCheck(err);
+
+    return m_dbClient.find(slot, query);
+}
+
+MojErr DatabaseInterface::DeleteByAccountId(Signal::SlotRef slot, const MojChar* kindId,
+                                            const MojObject& accountId)
+{
+    MojDbQuery query;
+    MojErr err = query.from(kindId);
+    MojErrCheck(err);
+    err = query.where("accountId", MojDbQuery::OpEq, accountId);
+    MojErrCheck(err);
+
+    return m_dbClient.del(slot, query);
+}
+
 MojErr DatabaseInterface::SaveFolders(Signal::SlotRef slot, const std::vector<MojObject>& folders)
 {
     if (folders.empty()) {
@@ -84,6 +166,62 @@ MojErr DatabaseInterface::PutItems(Signal::SlotRef slot, const std::vector<MojOb
     return m_dbClient.put(slot, items.data(), items.data() + items.size());
 }
 
+MojErr DatabaseInterface::GetById(Signal::SlotRef slot, const MojChar* kindId,
+                                  const MojObject& id)
+{
+    MojDbQuery query;
+    MojErr err = query.from(kindId);
+    MojErrCheck(err);
+    err = query.where("_id", MojDbQuery::OpEq, id);
+    MojErrCheck(err);
+
+    return m_dbClient.find(slot, query);
+}
+
+MojErr DatabaseInterface::GetItemsByIds(Signal::SlotRef slot, const MojChar* kindId,
+                                        const std::vector<MojObject>& ids)
+{
+    if (ids.empty()) {
+        return MojErrNone;
+    }
+
+    MojDbQuery query;
+    MojErr err = query.from(kindId);
+    MojErrCheck(err);
+
+    MojObject idArray(MojObject::TypeArray);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        err = idArray.push(ids[i]);
+        MojErrCheck(err);
+    }
+    err = query.where("_id", MojDbQuery::OpEq, idArray);
+    MojErrCheck(err);
+
+    return m_dbClient.find(slot, query);
+}
+
+MojErr DatabaseInterface::DeleteByIds(Signal::SlotRef slot, const MojChar* kindId,
+                                      const std::vector<MojObject>& ids)
+{
+    if (ids.empty()) {
+        return MojErrNone;
+    }
+
+    MojDbQuery query;
+    MojErr err = query.from(kindId);
+    MojErrCheck(err);
+
+    MojObject idArray(MojObject::TypeArray);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        err = idArray.push(ids[i]);
+        MojErrCheck(err);
+    }
+    err = query.where("_id", MojDbQuery::OpEq, idArray);
+    MojErrCheck(err);
+
+    return m_dbClient.del(slot, query);
+}
+
 MojErr DatabaseInterface::DeleteItemsByServerIds(Signal::SlotRef slot, const MojObject& folderId,
                                                  const std::vector<std::string>& serverIds,
                                                  const MojChar* kindId)
@@ -106,4 +244,40 @@ MojErr DatabaseInterface::DeleteItemsByServerIds(Signal::SlotRef slot, const Moj
     MojErrCheck(err);
 
     return m_dbClient.del(slot, query);
+}
+
+MojErr DatabaseInterface::GetItemsByServerIds(Signal::SlotRef slot, const MojChar* scopeProp,
+                                              const MojObject& scopeValue, const MojChar* kindId,
+                                              const MojDbQuery::Page& page)
+{
+    // Query by a single indexed property (scopeProp): "folderId" for
+    // email/calendar/contacts, "taskListId" for tasks. A compound {scope EQ +
+    // serverId IN[...]} clause, or a serverId-only clause, has no matching index
+    // on these kinds and fails -3965 (MojErrDbNoIndexForQuery), which would
+    // silently disable dedup. The caller pages the whole collection via
+    // DatabaseAdapter::GetNextPage().
+    MojDbQuery query;
+    MojErr err = query.from(kindId);
+    MojErrCheck(err);
+    err = query.where(scopeProp, MojDbQuery::OpEq, scopeValue);
+    MojErrCheck(err);
+
+    // Only need the mapping serverId -> _id to stamp existing ids onto upserts.
+    err = query.select("_id");
+    MojErrCheck(err);
+    err = query.select("serverId");
+    MojErrCheck(err);
+
+    query.limit(500);   // db8's max page size; GetNextPage walks the rest
+    query.page(page);
+
+    return m_dbClient.find(slot, query);
+}
+
+MojErr DatabaseInterface::MergeItems(Signal::SlotRef slot, const std::vector<MojObject>& items)
+{
+    if (items.empty()) {
+        return MojErrNone;
+    }
+    return m_dbClient.merge(slot, items.data(), items.data() + items.size());
 }

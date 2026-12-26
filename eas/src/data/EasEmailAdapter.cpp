@@ -35,6 +35,8 @@ const char* const EasEmailAdapter::EAS_EMAIL_KIND = "com.palm.email.eas:1";
 const char* const EasEmailAdapter::SERVER_ID = "serverId";
 const char* const EasEmailAdapter::SYNC_KEY = "easSyncKey";
 const char* const EasEmailAdapter::CONVERSATION_ID = "easConversationId";
+const char* const EasEmailAdapter::TRANSIENT_BODY_DATA = "_easBodyData";
+const char* const EasEmailAdapter::TRANSIENT_BODY_MIME = "_easBodyMime";
 
 EasEmailAdapter::EasEmailAdapter()
 {
@@ -115,30 +117,26 @@ void EasEmailAdapter::ParseFromEas(const MojObject& easData, MojObject& dbObj)
         dbObj.putString("priority", priority.data());
     }
 
-    // Body content
+    // Body content. The Email app renders the body from a file on disk
+    // (parts[].path + mimeType, part type "body"), not from inline content, and a
+    // large/HTML body inlined in the db8 object breaks the put with "invalid json".
+    // So stash the raw body + mime as transient fields and let SyncCommand write
+    // the file and build the real part; also derive the list preview ("summary").
     MojString body;
     if (easData.get("body", body, found) == MojErrNone && found) {
-        MojObject parts;
-        MojObject part;
-
         MojInt64 bodyType = 1;
         easData.get("bodyType", bodyType);
-        
-        switch (bodyType) {
-            case 2:  // HTML
-                part.putString("type", "text/html");
-                break;
-            case 4:  // MIME
-                part.putString("type", "message/rfc822");
-                break;
-            default: // Plain text
-                part.putString("type", "text/plain");
-                break;
-        }
-        part.putString("content", body.data());
-        
-        parts.push(part);
-        dbObj.put("parts", parts);
+
+        // 1=plain, 2=HTML, 3=RTF, 4=MIME. We only render text; treat HTML as
+        // text/html and everything else as text/plain.
+        const bool isHtml = (bodyType == 2);
+        const char* mimeType = isHtml ? "text/html" : "text/plain";
+
+        dbObj.putString(TRANSIENT_BODY_DATA, body.data());
+        dbObj.putString(TRANSIENT_BODY_MIME, mimeType);
+
+        std::string summary = MakeSummary(std::string(body.data(), body.length()), isHtml);
+        dbObj.putString("summary", summary.c_str());
     }
 
     // Truncated flag - bool get returns bool directly
@@ -310,6 +308,77 @@ int64_t EasEmailAdapter::ParseEasDate(const std::string& dateStr)
     }
 
     return 0;
+}
+
+std::string EasEmailAdapter::MakeSummary(const std::string& body, bool isHtml)
+{
+    static const size_t kMaxSummary = 256;
+
+    std::string out;
+    out.reserve(kMaxSummary + 16);
+
+    bool inTag = false;
+    bool lastWasSpace = true;  // trim leading whitespace
+
+    for (size_t i = 0; i < body.length() && out.length() < kMaxSummary; ++i) {
+        char c = body[i];
+
+        if (isHtml) {
+            if (c == '<') { inTag = true; continue; }
+            if (c == '>') { inTag = false; c = ' '; }
+            if (inTag) { continue; }
+            // Decode the handful of entities worth showing in a preview.
+            if (c == '&') {
+                size_t semi = body.find(';', i);
+                if (semi != std::string::npos && semi - i <= 6) {
+                    std::string ent = body.substr(i + 1, semi - i - 1);
+                    i = semi;
+                    if (ent == "amp") c = '&';
+                    else if (ent == "lt") c = '<';
+                    else if (ent == "gt") c = '>';
+                    else if (ent == "quot") c = '"';
+                    else if (ent == "apos" || ent == "#39") c = '\'';
+                    else { c = ' '; }  // nbsp and anything else -> space
+                }
+            }
+        }
+
+        // Collapse whitespace runs to single spaces, and drop any other control
+        // character (keeping UTF-8 high bytes) so the snippet is valid JSON for
+        // the db8 put. 0x80+ bytes are negative as signed char, so compare as
+        // unsigned.
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20 || uc == 0x7f) {
+            if (lastWasSpace) { continue; }
+            out += ' ';
+            lastWasSpace = true;
+        } else {
+            out += c;
+            lastWasSpace = false;
+        }
+    }
+
+    // Truncation may have cut a multibyte UTF-8 character in half; drop any
+    // partial trailing sequence so the snippet stays valid UTF-8 (and therefore
+    // valid JSON -- an invalid string fails the whole db8 put with -3969).
+    size_t n = out.size();
+    size_t cont = 0;
+    while (cont < n && (static_cast<unsigned char>(out[n - 1 - cont]) & 0xC0) == 0x80) {
+        ++cont;  // count trailing continuation bytes (10xxxxxx)
+    }
+    if (cont < n) {
+        unsigned char lead = static_cast<unsigned char>(out[n - 1 - cont]);
+        size_t need = (lead >= 0xF0) ? 4 : (lead >= 0xE0) ? 3 : (lead >= 0xC0) ? 2 : 1;
+        if (need > 1 && cont + 1 < need) {
+            out.erase(n - 1 - cont);  // incomplete char: drop the lead + its continuations
+        }
+    }
+
+    // Trim a trailing space.
+    if (!out.empty() && out[out.length() - 1] == ' ') {
+        out.erase(out.length() - 1);
+    }
+    return out;
 }
 
 std::string EasEmailAdapter::FormatEasDate(int64_t timestamp)

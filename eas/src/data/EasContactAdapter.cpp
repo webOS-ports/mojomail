@@ -18,8 +18,8 @@
 
 #include "data/EasContactAdapter.h"
 
-const char* const EasContactAdapter::EAS_CONTACT_KIND = "com.palm.contact:1";
-const char* const EasContactAdapter::SERVER_ID = "easServerId";
+const char* const EasContactAdapter::EAS_CONTACT_KIND = "com.palm.contact.eas:1";
+const char* const EasContactAdapter::SERVER_ID = "serverId";
 
 EasContactAdapter::EasContactAdapter()
 {
@@ -197,19 +197,22 @@ void EasContactAdapter::ParsePhoneNumbers(const MojObject& easData, MojObject& p
         const char* type;
     };
     
+    // webOS stores the phone type as a "type_*" token (the Contacts app maps it to a
+    // label); a bare "mobile" matches nothing and renders as the wrong label (e.g.
+    // "Teams"). Map every EAS phone field to a token in the standard webOS set.
     static const PhoneMapping mappings[] = {
-        {"homePhoneNumber", "home"},
-        {"home2PhoneNumber", "home"},
-        {"businessPhoneNumber", "work"},
-        {"business2PhoneNumber", "work"},
-        {"mobilePhoneNumber", "mobile"},
-        {"carPhoneNumber", "car"},
-        {"homeFaxNumber", "homeFax"},
-        {"businessFaxNumber", "workFax"},
-        {"pagerNumber", "pager"},
-        {"assistantPhoneNumber", "assistant"},
-        {"companyMainPhone", "company"},
-        {"radioPhoneNumber", "radio"}
+        {"homePhoneNumber", "type_home"},
+        {"home2PhoneNumber", "type_home"},
+        {"businessPhoneNumber", "type_work"},
+        {"business2PhoneNumber", "type_work"},
+        {"mobilePhoneNumber", "type_mobile"},
+        {"carPhoneNumber", "type_other"},
+        {"homeFaxNumber", "type_home_fax"},
+        {"businessFaxNumber", "type_work_fax"},
+        {"pagerNumber", "type_pager"},
+        {"assistantPhoneNumber", "type_other"},
+        {"companyMainPhone", "type_work"},
+        {"radioPhoneNumber", "type_other"}
     };
 
     for (size_t i = 0; i < sizeof(mappings)/sizeof(mappings[0]); ++i) {
@@ -227,30 +230,54 @@ void EasContactAdapter::ParseEmails(const MojObject& easData, MojObject& emails)
 {
     bool found;
 
-    // EAS supports up to 3 email addresses
+    // EAS supports up to 3 email addresses. Exchange often sends each as a full
+    // RFC 822 mailbox, '"Display Name" <addr@domain>'; store just the bare address
+    // (webOS expects it) and tag the type with the "type_*" token the app maps.
     MojString email1, email2, email3;
 
     if (easData.get("email1Address", email1, found) == MojErrNone && found && email1.length() > 0) {
         MojObject email;
-        email.putString("value", email1.data());
-        email.putString("type", "work");
+        email.putString("value", ExtractEmailAddress(email1.data()).c_str());
+        email.putString("type", "type_work");
         email.putBool("primary", true);
         emails.push(email);
     }
 
     if (easData.get("email2Address", email2, found) == MojErrNone && found && email2.length() > 0) {
         MojObject email;
-        email.putString("value", email2.data());
-        email.putString("type", "home");
+        email.putString("value", ExtractEmailAddress(email2.data()).c_str());
+        email.putString("type", "type_home");
         emails.push(email);
     }
 
     if (easData.get("email3Address", email3, found) == MojErrNone && found && email3.length() > 0) {
         MojObject email;
-        email.putString("value", email3.data());
-        email.putString("type", "other");
+        email.putString("value", ExtractEmailAddress(email3.data()).c_str());
+        email.putString("type", "type_other");
         emails.push(email);
     }
+}
+
+// Reduce an EAS email value to a bare address. Exchange sends email fields as a
+// full RFC 822 mailbox like '"Last, First" <addr@domain>'; prefer the part inside
+// the angle brackets, else strip surrounding quotes/whitespace.
+std::string EasContactAdapter::ExtractEmailAddress(const std::string& raw)
+{
+    std::string::size_type lt = raw.find('<');
+    std::string::size_type gt = raw.find('>', lt == std::string::npos ? 0 : lt);
+    std::string addr;
+    if (lt != std::string::npos && gt != std::string::npos && gt > lt) {
+        addr = raw.substr(lt + 1, gt - lt - 1);
+    } else {
+        addr = raw;
+    }
+    // Trim whitespace and stray quotes.
+    std::string::size_type b = addr.find_first_not_of(" \t\"'");
+    std::string::size_type e = addr.find_last_not_of(" \t\"'");
+    if (b == std::string::npos) {
+        return raw;  // nothing usable; keep original rather than emptying it
+    }
+    return addr.substr(b, e - b + 1);
 }
 
 void EasContactAdapter::ParseAddresses(const MojObject& easData, MojObject& addresses)

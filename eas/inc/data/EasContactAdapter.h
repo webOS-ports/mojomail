@@ -65,6 +65,9 @@ private:
      */
     static void ParseEmails(const MojObject& easData, MojObject& emails);
 
+    // Reduce an EAS email value ('"Name" <addr>') to a bare address for storage.
+    static std::string ExtractEmailAddress(const std::string& raw);
+
     /**
      * Parse addresses (home, work, other)
      */

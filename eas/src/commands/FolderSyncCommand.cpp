@@ -118,6 +118,11 @@ public:
                 break;
             case EasTagCode::FolderHierarchy_Type:
                 m_currentFolder.SetType(static_cast<EasFolderType::Type>(atoi(text.c_str())));
+                // Favorite the Inbox by default so it shows in the Email app's
+                // unified/favorites view, matching imap/pop.
+                if (m_currentFolder.GetType() == EasFolderType::DefaultInbox) {
+                    m_currentFolder.SetFavorite(true);
+                }
                 break;
             default:
                 break;
@@ -145,8 +150,10 @@ FolderSyncCommand::FolderSyncCommand(EasClient& client)
     : EasNetworkCommand(client, EasCommandType::FolderSync)
     , m_status(0)
     , m_deferNotify(false)
+    , m_existingFolderIdsResolved(false)
     , m_saveFoldersSlot(this, &FolderSyncCommand::SaveFoldersResponse)
     , m_deleteFoldersSlot(this, &FolderSyncCommand::DeleteFoldersResponse)
+    , m_getFoldersSlot(this, &FolderSyncCommand::GetFoldersResponse)
 {
     // Get current sync key from client's account
     if (client.GetAccount()) {
@@ -243,9 +250,25 @@ void FolderSyncCommand::SaveFoldersToDatabase()
 
     DatabaseInterface* db = GetClient().GetDatabaseInterface().get();
     if (db) {
-        // Added + updated folders both go through the same put() upsert (db8
-        // put with no _id creates, matching folder's own _id updates in place —
-        // same convention as EasClient::SaveAccountToDatabase).
+        // Dedup: before the first save, fetch this account's existing folders so a
+        // re-prime (every folder arrives as an <Add> with no _id) stamps the stored
+        // _id onto each and updates in place, instead of creating a second row for
+        // every folder. Without this, each FolderSync-from-0 doubles the folder list.
+        // Resolved once; GetFoldersResponse fills the map and re-enters here.
+        if (!m_existingFolderIdsResolved &&
+            (!m_addedFolders.empty() || !m_updatedFolders.empty())) {
+            MojErr err = db->GetFolders(m_getFoldersSlot, GetClient().GetAccountId());
+            if (err != MojErrNone) {
+                MojLogError(s_log, "GetFolders (dedup) failed to issue request: %d", (int)err);
+                m_existingFolderIdsResolved = true;  // fall through; dedup skipped
+            } else {
+                return;  // resume in GetFoldersResponse()
+            }
+        }
+
+        // Added + updated folders both go through the same put() upsert. A folder
+        // whose serverId already exists gets the stored _id stamped on (below) so
+        // put updates it in place; a genuinely new folder has no _id and is created.
         std::vector<MojObject> upserts;
         upserts.reserve(m_addedFolders.size() + m_updatedFolders.size());
         for (size_t i = 0; i < m_addedFolders.size(); ++i) {
@@ -256,6 +279,18 @@ void FolderSyncCommand::SaveFoldersToDatabase()
             MojObject dbObj;
             m_addedFolders[i].ToDatabase(dbObj);
             dbObj.put("accountId", GetClient().GetAccountId());
+            // Reuse the existing row's _id if this serverId is already stored, so the
+            // re-added folder updates in place (and the in-memory folder carries the
+            // real _id for item folderIds via SaveFoldersResponse).
+            MojObject existingId;
+            if (!dbObj.get("_id", existingId)) {
+                std::map<std::string, MojObject>::const_iterator it =
+                    m_existingFolderIds.find(m_addedFolders[i].GetServerId());
+                if (it != m_existingFolderIds.end()) {
+                    dbObj.put("_id", it->second);
+                    m_addedFolders[i].SetId(it->second);
+                }
+            }
             upserts.push_back(dbObj);
         }
         for (size_t i = 0; i < m_updatedFolders.size(); ++i) {
@@ -265,6 +300,14 @@ void FolderSyncCommand::SaveFoldersToDatabase()
             MojObject dbObj;
             m_updatedFolders[i].ToDatabase(dbObj);
             dbObj.put("accountId", GetClient().GetAccountId());
+            MojObject existingId;
+            if (!dbObj.get("_id", existingId)) {
+                std::map<std::string, MojObject>::const_iterator it =
+                    m_existingFolderIds.find(m_updatedFolders[i].GetServerId());
+                if (it != m_existingFolderIds.end()) {
+                    dbObj.put("_id", it->second);
+                }
+            }
             upserts.push_back(dbObj);
         }
         if (!upserts.empty()) {
@@ -341,5 +384,34 @@ MojErr FolderSyncCommand::DeleteFoldersResponse(MojObject& response, MojErr errC
     } else {
         MojLogDebug(s_log, "Folder(s) deleted from database");
     }
+    return MojErrNone;
+}
+
+// Dedup lookup result: map each existing folder's serverId -> _id, then re-enter the
+// save so re-added folders update in place instead of duplicating.
+MojErr FolderSyncCommand::GetFoldersResponse(MojObject& response, MojErr errCode)
+{
+    if (errCode != MojErrNone) {
+        MojLogError(s_log, "GetFolders (dedup) failed: %d", (int)errCode);
+    } else {
+        MojObject results;
+        if (response.get("results", results)) {
+            for (MojObject::ConstArrayIterator it = results.arrayBegin();
+                 it != results.arrayEnd(); ++it) {
+                MojObject id;
+                MojString serverId;
+                bool haveSid = false;
+                if (it->get("_id", id) &&
+                    it->get("serverId", serverId, haveSid) == MojErrNone && haveSid) {
+                    m_existingFolderIds[std::string(serverId.data())] = id;
+                }
+            }
+            MojLogInfo(s_log, "Folder dedup: %zu existing folders mapped by serverId",
+                       m_existingFolderIds.size());
+        }
+    }
+
+    m_existingFolderIdsResolved = true;
+    SaveFoldersToDatabase();
     return MojErrNone;
 }

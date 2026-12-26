@@ -20,6 +20,7 @@
 #define DATABASEINTERFACE_H
 
 #include "db/MojDbServiceClient.h"
+#include "db/MojDbQuery.h"
 #include "core/MojObject.h"
 #include <string>
 #include <vector>
@@ -57,17 +58,66 @@ public:
     virtual MojErr GetAccount(Signal::SlotRef slot, const MojObject& accountId);
     virtual MojErr SaveAccount(Signal::SlotRef slot, const MojObject& accountObj);
 
+    // Account teardown: delete every record of kindId belonging to accountId. Used
+    // by accountDeleted to purge the account's mail/folders/account record —
+    // mojomail-eas owns these kinds, so the Accounts service cannot delete them.
+    virtual MojErr DeleteByAccountId(Signal::SlotRef slot, const MojChar* kindId,
+                                     const MojObject& accountId);
+
+    // Delete every email whose folderId is in folderIds. com.palm.email.eas is
+    // indexed by folderId (not accountId), so an account's mail must be purged per
+    // folder, mirroring how it is synced and saved.
+    virtual MojErr DeleteEmailsByFolderIds(Signal::SlotRef slot,
+                                           const std::vector<MojObject>& folderIds);
+
     // Folders (kind com.palm.folder.eas:1)
     virtual MojErr SaveFolders(Signal::SlotRef slot, const std::vector<MojObject>& folders);
+    // Load every folder belonging to accountId — used to repopulate a cold client's
+    // in-memory folder working set after a restart (the folders are already in db;
+    // an incremental FolderSync would return only changes, not the full list).
+    virtual MojErr GetFolders(Signal::SlotRef slot, const MojObject& accountId);
     virtual MojErr DeleteFolderByServerId(Signal::SlotRef slot, const MojObject& accountId,
                                           const std::string& serverId);
+    // Persist a folder's advanced syncKey (merge, so the folder's other fields
+    // are preserved). Without this the key lives only in memory and every
+    // restart re-primes the folder from scratch, re-downloading & duplicating
+    // every item.
+    virtual MojErr UpdateFolderSyncKey(Signal::SlotRef slot, const MojObject& folderId,
+                                       const std::string& syncKey);
 
     // Security policy (kind com.palm.securitypolicy.eas:1)
     virtual MojErr SavePolicy(Signal::SlotRef slot, const MojObject& policyObj);
 
+    // Task list (kind com.palm.tasklist.eas:1). EAS tasks (com.palm.task:1)
+    // require a taskListId; SyncCommand find-or-creates the account's single
+    // EAS task list via this query (the kind indexes accountId).
+    virtual MojErr GetTaskList(Signal::SlotRef slot, const MojObject& accountId);
+
+    // Calendar (kind com.palm.calendar.eas:1). EAS events (com.palm.calendarevent:1)
+    // need a calendarId pointing at a com.palm.calendar record, or the Calendar app
+    // shows neither a calendar nor its events; SyncCommand find-or-creates the
+    // account's single EAS calendar via this query (the kind indexes accountId).
+    virtual MojErr GetCalendar(Signal::SlotRef slot, const MojObject& accountId);
+
     // Items — emails/contacts/calendar events/tasks, kind already set on each
     // object by the relevant adapter (EasEmailAdapter etc.) before being passed in.
     virtual MojErr PutItems(Signal::SlotRef slot, const std::vector<MojObject>& items);
+
+    // Fetch a single record by its db8 _id (used by the mail-action commands to
+    // resolve an emailId handed over the bus into its full db object / serverId).
+    virtual MojErr GetById(Signal::SlotRef slot, const MojChar* kindId, const MojObject& id);
+
+    // Fetch every record of kindId whose _id is in ids ("_id in [...]" — _id is
+    // always indexed). Used to resolve a batch of emailIds to their serverIds for
+    // Move/Delete.
+    virtual MojErr GetItemsByIds(Signal::SlotRef slot, const MojChar* kindId,
+                                 const std::vector<MojObject>& ids);
+
+    // Delete every record of kindId whose _id is in ids. Used to drop the local
+    // copy of messages after a successful server-side action (e.g. the outbox
+    // draft after SendMail).
+    virtual MojErr DeleteByIds(Signal::SlotRef slot, const MojChar* kindId,
+                               const std::vector<MojObject>& ids);
 
     // One query, one async round trip for every delete in a sync batch — builds a
     // "serverId in [...]" query (MojDbQuery supports an array-valued OpEq for this;
@@ -76,6 +126,23 @@ public:
     virtual MojErr DeleteItemsByServerIds(Signal::SlotRef slot, const MojObject& folderId,
                                           const std::vector<std::string>& serverIds,
                                           const MojChar* kindId);
+
+    // Dedup support: fetch {_id, serverId} for every record of kindId in one
+    // collection, a page at a time (db8 caps a find at 500 rows), so SyncCommand
+    // can map serverId->_id and route a re-synced Add/Change to MergeItems (update
+    // in place) instead of a blind PutItems create. Scoped by a single indexed
+    // property: "folderId" for email/calendar/contacts (the kinds index it), but
+    // "taskListId" for com.palm.task:1, which indexes neither folderId nor serverId
+    // (querying either there fails -3965 and silently disables dedup). Caller pages
+    // with DatabaseAdapter::GetNextPage(response, page) until it returns false.
+    virtual MojErr GetItemsByServerIds(Signal::SlotRef slot, const MojChar* scopeProp,
+                                       const MojObject& scopeValue, const MojChar* kindId,
+                                       const MojDbQuery::Page& page);
+
+    // Merge (update-in-place) a batch of objects that each already carry an _id.
+    // Unlike PutItems (create), merge preserves db fields not present in the object,
+    // so a partial server <Change> (e.g. read-flag only) doesn't wipe body/subject.
+    virtual MojErr MergeItems(Signal::SlotRef slot, const std::vector<MojObject>& items);
 
 protected:
     MojDbServiceClient& m_dbClient;

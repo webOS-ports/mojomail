@@ -1,0 +1,20 @@
+{
+	"id": "com.palm.calendarevent.eas:1",
+	"owner": "com.palm.eas",
+	"extends": ["com.palm.calendarevent:1"],
+	"indexes": [
+		{
+			"name": "EventByServer",
+			"props": [
+				{ "name": "folderId" },
+				{ "name": "serverId" }
+			]
+		},
+		{
+			"name": "EventByAccount",
+			"props": [
+				{ "name": "accountId" }
+			]
+		}
+	]
+}

@@ -97,6 +97,14 @@ public:
     std::string GetAccountIdString() const { return m_accountIdString; }
     bool HasAccount() const;
 
+    // Cache of the account's single EAS calendar _id, shared across every Calendar
+    // SyncCommand (there is one per window). The first command resolves it (find or
+    // create) and caches it here; the rest reuse it, so a multi-window Calendar
+    // prime does not race to create duplicate "Exchange" calendar records.
+    bool HasCachedCalendarId() const { return m_calendarIdKnown; }
+    const MojObject& CachedCalendarId() const { return m_calendarId; }
+    void SetCachedCalendarId(const MojObject& id) { m_calendarId = id; m_calendarIdKnown = true; }
+
     // State management
     State GetState() const { return m_state; }
     void SetState(State state);
@@ -115,6 +123,30 @@ public:
     void SyncFolder(const MojObject& folderId);
     void StartPing();
     void StopPing();
+
+    // Account teardown (accountDeleted): delete this account's db8 data — mail,
+    // folders and the account record. mojomail-eas owns those kinds, so the
+    // Accounts service's own del is permission-denied and the purge must run here.
+    void PurgeAccountData();
+
+    // Repopulate the in-memory folder working set from db8 (cold client after a
+    // restart), then sync. See m_syncAfterFolderSync / the cold-client path.
+    void LoadFoldersFromDatabase();
+
+    // Folder working-set lookups (populated by FolderSync; see m_folders). Used by
+    // the mail-action commands to turn a folder db8 _id (or EAS server id) handed
+    // over the bus into the EAS collection id the protocol needs.
+    // folderId may be either the db8 _id or the EAS serverId. Returns false if the
+    // folder is not in the in-memory working set.
+    bool GetFolderServerId(const MojObject& folderId, std::string& serverIdOut) const;
+    // Map an EAS collection (server) id back to the folder's db8 _id.
+    bool GetFolderIdByServerId(const std::string& serverId, MojObject& folderIdOut) const;
+    // Current per-folder Sync key (by EAS server id), or "" if unknown.
+    std::string GetFolderSyncKeyByServerId(const std::string& serverId) const;
+    // Update the in-memory per-folder Sync key after a standalone Sync (e.g. the
+    // delete-via-Sync in DeleteEmailCommand). Not persisted: on a cold restart the
+    // stale key simply triggers a Status-3 resync of that folder, which self-heals.
+    void UpdateFolderSyncKey(const std::string& serverId, const std::string& newSyncKey);
 
     // Protocol info
     std::string GetProtocolVersion() const { return m_protocolVersion; }
@@ -169,6 +201,31 @@ protected:
     // com.palm.service.accounts/readCredentials response (for SeedAccountWithCredentials)
     MojErr ReadCredentialsResponse(MojObject& response, MojErr errCode);
 
+    // PIM capability self-heal: ensure the account advertises the CALENDAR,
+    // CONTACTS and REMOTECONTACTS capability providers. The Calendar and Contacts
+    // apps only surface an account's calendars/contacts when its capabilityProviders
+    // list the matching capability, and enyo's GalService likewise needs
+    // REMOTECONTACTS for GAL in Compose. Accounts created before the template gained
+    // these providers lack them; this reads the account (getAccountInfo) and adds
+    // whichever are missing via modifyAccount. Idempotent, fire-and-forget, and
+    // independent of the sync state machine. mojomail-eas is in the template's
+    // write/read permissions, so the Accounts service accepts the call.
+    void EnsurePimCapabilities();
+    MojErr GetAccountInfoResponse(MojObject& response, MojErr errCode);
+    MojErr ModifyCapabilitiesResponse(MojObject& response, MojErr errCode);
+
+    // Shared response handler for PurgeAccountData()'s deletes (logs the deleted
+    // count / any error; the teardown is otherwise fire-and-forget).
+    MojErr PurgeResponse(MojObject& response, MojErr errCode);
+
+    // Response for PurgeAccountData()'s folder lookup: collects the account's
+    // folder ids, deletes their mail (email.eas is indexed by folderId, not
+    // accountId), then deletes the folders and the account record.
+    MojErr PurgeFoldersResponse(MojObject& response, MojErr errCode);
+
+    // Response for LoadFoldersFromDatabase(): rebuild m_folders, then sync.
+    MojErr LoadFoldersResponse(MojObject& response, MojErr errCode);
+
     static MojLogger s_log;
 
     EasBusDispatcher*                       m_busDispatcher;
@@ -185,6 +242,8 @@ protected:
 
     MojObject       m_accountId;
     std::string     m_accountIdString;
+    MojObject       m_calendarId;           // account's EAS calendar _id (see HasCachedCalendarId)
+    bool            m_calendarIdKnown = false;
     MojLogger&      m_log;
     State           m_state;
 
@@ -205,6 +264,14 @@ protected:
     bool            m_pingActive;
     int             m_pingHeartbeat;
 
+    // Set when a seed/refresh needs a sync (and, in push mode, DirectPush) to run
+    // once the account's folder list is in hand. FolderSyncSuccess() checks it and
+    // calls SyncAccount() instead of just going idle, so a freshly created account
+    // — or a cold client after a restart, whose in-memory m_folders is empty until
+    // a FolderSync repopulates it — actually pulls mail without waiting for an
+    // external syncAccount call.
+    bool            m_syncAfterFolderSync;
+
     // Account-save serialization. OptionsSuccess/ProvisionSuccess/FolderSyncSuccess
     // can each call SaveAccountToDatabase() before the first save's response has
     // captured the assigned _id; without this guard every such put has no _id and
@@ -224,6 +291,17 @@ protected:
     MojDbClient::Signal::Slot<EasClient>    m_saveAccountSlot;
     MojDbClient::Signal::Slot<EasClient>    m_saveAccountSlot2;
     MojServiceRequest::ReplySignal::Slot<EasClient>  m_readCredsSlot;
+    // GAL self-heal (EnsureRemoteContactsCapability): getAccountInfo + modifyAccount.
+    MojServiceRequest::ReplySignal::Slot<EasClient>  m_getAccountInfoSlot;
+    MojServiceRequest::ReplySignal::Slot<EasClient>  m_modifyCapsSlot;
+
+    // One slot per kind purged by PurgeAccountData() (mail, folders, account).
+    MojDbClient::Signal::Slot<EasClient>    m_delEmailsSlot;
+    MojDbClient::Signal::Slot<EasClient>    m_delFoldersSlot;
+    MojDbClient::Signal::Slot<EasClient>    m_delAccountSlot;
+
+    MojDbClient::Signal::Slot<EasClient>    m_loadFoldersSlot;
+    MojDbClient::Signal::Slot<EasClient>    m_purgeFoldersSlot;
 };
 
 #endif /* EASCLIENT_H_ */

@@ -21,7 +21,7 @@
 #include <cstring>
 
 const char* const EasTaskAdapter::EAS_TASK_KIND = "com.palm.task:1";
-const char* const EasTaskAdapter::SERVER_ID = "easServerId";
+const char* const EasTaskAdapter::SERVER_ID = "serverId";
 
 EasTaskAdapter::EasTaskAdapter()
 {
@@ -44,9 +44,11 @@ void EasTaskAdapter::ParseFromEas(const MojObject& easData, MojObject& dbObj)
         dbObj.putString(SERVER_ID, serverId.data());
     }
 
-    // Subject/title
+    // Subject/title. The webOS Tasks app reads the title from "summary"; keep
+    // "subject" too for compatibility with anything that looks there.
     MojString subject;
     if (easData.get("subject", subject, found) == MojErrNone && found) {
+        dbObj.putString("summary", subject.data());
         dbObj.putString("subject", subject.data());
     }
 
@@ -77,10 +79,14 @@ void EasTaskAdapter::ParseFromEas(const MojObject& easData, MojObject& dbObj)
         dbObj.putInt("completedDate", ts);
     }
 
-    // Importance (0=low, 1=normal, 2=high)
+    // Importance (EAS: 0=low, 1=normal, 2=high). The com.palm.task:1 schema
+    // requires an INTEGER priority with enum [1=High, 2=Normal, 3=Low]; writing
+    // a string here fails schema validation (MojErr -985).
     MojInt64 importance = 1;
     if (easData.get("importance", importance)) {
-        dbObj.putString("priority", ConvertImportance(importance).c_str());
+        dbObj.putInt("priority", ConvertImportance(static_cast<int>(importance)));
+    } else {
+        dbObj.putInt("priority", 2);  // Normal — priority is a required property
     }
 
     // Complete status
@@ -168,10 +174,10 @@ void EasTaskAdapter::SerializeToEas(const MojObject& dbObj, MojObject& easData)
         easData.putString("dateCompleted", FormatEasDate(completedDate).c_str());
     }
 
-    // Priority
-    MojString priority;
-    if (dbObj.get("priority", priority, found) == MojErrNone && found) {
-        easData.putInt("importance", ConvertPriority(priority.data()));
+    // Priority (webOS integer enum: 1=High, 2=Normal, 3=Low)
+    MojInt64 priority = 2;
+    if (dbObj.get("priority", priority)) {
+        easData.putInt("importance", ConvertPriority(static_cast<int>(priority)));
     }
 
     // Completed
@@ -192,25 +198,44 @@ MojInt64 EasTaskAdapter::ParseEasDate(const std::string& dateStr)
     struct tm tm = {};
     int msec = 0;
 
-    int parsed = sscanf(dateStr.c_str(), "%d-%d-%dT%d:%d:%d.%dZ",
+    // EAS dates are compact/basic ISO 8601 with no separators, yyyyMMddTHHmmss[.fff]Z
+    // (per [MS-ASTASK]/[MS-ASCAL]); the width-limited conversions stop the fields
+    // running together. Extended ISO and date-only stay as fallbacks.
+    int parsed = sscanf(dateStr.c_str(), "%4d%2d%2dT%2d%2d%2d.%dZ",
                         &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
                         &tm.tm_hour, &tm.tm_min, &tm.tm_sec, &msec);
-
     if (parsed < 6) {
+        msec = 0;
+        parsed = sscanf(dateStr.c_str(), "%4d%2d%2dT%2d%2d%2dZ",
+                        &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
+                        &tm.tm_hour, &tm.tm_min, &tm.tm_sec);
+    }
+    if (parsed < 6) {
+        msec = 0;
+        parsed = sscanf(dateStr.c_str(), "%d-%d-%dT%d:%d:%d.%dZ",
+                        &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
+                        &tm.tm_hour, &tm.tm_min, &tm.tm_sec, &msec);
+    }
+    if (parsed < 6) {
+        msec = 0;
         parsed = sscanf(dateStr.c_str(), "%d-%d-%dT%d:%d:%dZ",
                         &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
                         &tm.tm_hour, &tm.tm_min, &tm.tm_sec);
     }
 
-    // Also try date-only format
+    // Also try date-only forms (compact yyyyMMdd, then extended yyyy-MM-dd).
+    if (parsed < 3) {
+        parsed = sscanf(dateStr.c_str(), "%4d%2d%2d",
+                        &tm.tm_year, &tm.tm_mon, &tm.tm_mday);
+    }
     if (parsed < 3) {
         parsed = sscanf(dateStr.c_str(), "%d-%d-%d",
                         &tm.tm_year, &tm.tm_mon, &tm.tm_mday);
-        if (parsed == 3) {
-            tm.tm_hour = 0;
-            tm.tm_min = 0;
-            tm.tm_sec = 0;
-        }
+    }
+    if (parsed == 3) {
+        tm.tm_hour = 0;
+        tm.tm_min = 0;
+        tm.tm_sec = 0;
     }
 
     if (parsed >= 3) {
@@ -228,29 +253,38 @@ std::string EasTaskAdapter::FormatEasDate(MojInt64 timestamp)
     time_t secs = timestamp / 1000;
     int msec = timestamp % 1000;
 
+    (void)msec;  // EAS DateTime is whole-second.
+
     struct tm tm;
     gmtime_r(&secs, &tm);
 
+    // Compact/basic form Exchange expects, yyyyMMddTHHmmssZ.
     char buf[96];
-    snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+    snprintf(buf, sizeof(buf), "%04d%02d%02dT%02d%02d%02dZ",
              tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-             tm.tm_hour, tm.tm_min, tm.tm_sec, msec);
+             tm.tm_hour, tm.tm_min, tm.tm_sec);
 
     return buf;
 }
 
-std::string EasTaskAdapter::ConvertImportance(int importance)
+// EAS importance (0=low, 1=normal, 2=high) -> webOS task priority (1=High,
+// 2=Normal, 3=Low).
+int EasTaskAdapter::ConvertImportance(int importance)
 {
     switch (importance) {
-        case 0: return "low";
-        case 2: return "high";
-        default: return "normal";
+        case 0: return 3;  // low  -> Low
+        case 2: return 1;  // high -> High
+        default: return 2; // normal -> Normal
     }
 }
 
-int EasTaskAdapter::ConvertPriority(const std::string& priority)
+// webOS task priority (1=High, 2=Normal, 3=Low) -> EAS importance (0=low,
+// 1=normal, 2=high).
+int EasTaskAdapter::ConvertPriority(int priority)
 {
-    if (priority == "low") return 0;
-    if (priority == "high") return 2;
-    return 1;  // normal
+    switch (priority) {
+        case 1: return 2;  // High -> high
+        case 3: return 0;  // Low  -> low
+        default: return 1; // Normal -> normal
+    }
 }
