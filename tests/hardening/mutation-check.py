@@ -144,6 +144,41 @@ MUTANTS = [
     ("eas-failure-does-not-complete", "eas/src/commands/EasCommand.cpp",
      "    Complete();\n}", "}",
      "EasCommandFailureTest"),
+    # What the PIM upload writes, checked against a mailbox on Exchange Online
+    # (EAS 16.1): a DtStamp makes the server refuse the event (Status 6); with
+    # no Reminder element it gives a new event its default reminder; a removed
+    # location has to be sent empty; an all-day event is local dates in the
+    # database and UTC dates on the wire.
+    ("eas-event-dtstamp-sent-in-16", "eas/src/data/EasEventAdapter.cpp",
+     "    if (!v16) {\n        encoder.Text(EasTagCode::Calendar_DtStamp,",
+     "    if (true) {\n        encoder.Text(EasTagCode::Calendar_DtStamp,",
+     "EasPimEncoderTest.EventAdd16FollowsAscal"),
+    ("eas-event-no-empty-reminder", "eas/src/data/EasEventAdapter.cpp",
+     "        encoder.EmptyTag(EasTagCode::Calendar_Reminder);", "",
+     "EasPimEncoderTest.EventWithoutUsableAlarmSendsEmptyReminder"),
+    ("eas-event-alarm-duration-ignored", "eas/src/data/EasEventAdapter.cpp",
+     "            case 'H': if (!inTime) return -1; minutes += n * 60; break;",
+     "            case 'H': if (!inTime) return -1; minutes += n; break;",
+     "EasPimEncoderTest.EventAlarmBecomesReminderMinutes"),
+    ("eas-event-location-not-cleared", "eas/src/data/EasEventAdapter.cpp",
+     "    } else if (!isAdd) {\n        // Left out, the server keeps",
+     "    } else if (false) {\n        // Left out, the server keeps",
+     "EasPimEncoderTest.EventChangeClearsLocation"),
+    ("eas-allday-kept-in-server-form", "eas/src/data/EasEventAdapter.cpp",
+     '    if (allDay && dbObj.get("dtstart", dayStart)', '    if (false && dbObj.get("dtstart", dayStart)',
+     "EasPimLocalTimeTest.AllDayFromServerIsStoredInLocalForm"),
+    ("eas-allday-sent-with-time-zone", "eas/src/data/EasEventAdapter.cpp",
+     "    if (!(v16 && allDay)) {", "    if (true) {",
+     "EasPimEncoderTest.AllDayEvent16HasNoTimeZoneAndNoTimeOfDay"),
+    ("eas-address-type-not-a-token", "eas/src/data/EasContactAdapter.cpp",
+     '        homeAddr.putString("type", "type_home");', '        homeAddr.putString("type", "home");',
+     "EasPimEncoderTest.ContactAddressTypes"),
+    ("eas-contact-note-wrong-property", "eas/src/data/EasContactAdapter.cpp",
+     '        dbObj.putString("note", body.data());', '        dbObj.putString("notes", body.data());',
+     "EasPimEncoderTest.ContactNoteIsTheAppsProperty"),
+    ("eas-task-markup-note-uploaded", "eas/src/data/EasTaskAdapter.cpp",
+     "        !IsMarkup(note)) {", "        true) {",
+     "EasPimEncoderTest.TaskFallsBackToSummaryAndSkipsMarkup"),
 ]
 
 TREE = os.path.join(opts.work, "src")

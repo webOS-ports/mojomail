@@ -25,6 +25,22 @@ include(webOS/webOS)
 webos_modules_init(1 0 0 QUALIFIER RC2)
 webos_component(1 0 0)
 
+# Sanitizers for the test and hardening harness (tests/hardening/ at the top
+# of the repository). Never on for an image build:
+#   cmake -DMOJ_SANITIZE=address,undefined ...
+set(MOJ_SANITIZE "" CACHE STRING
+    "Sanitizers, as -fsanitize= takes them (address,undefined or thread)")
+set(MOJ_NO_SANITIZE "" CACHE STRING
+    "Checks to leave out of MOJ_SANITIZE, as -fno-sanitize= takes them")
+if(MOJ_SANITIZE)
+    set(MOJ_SANITIZE_FLAGS -fsanitize=${MOJ_SANITIZE})
+    if(MOJ_NO_SANITIZE)
+        list(APPEND MOJ_SANITIZE_FLAGS -fno-sanitize=${MOJ_NO_SANITIZE})
+    endif()
+    add_compile_options(${MOJ_SANITIZE_FLAGS} -fno-omit-frame-pointer -fno-sanitize-recover=all)
+    link_libraries(${MOJ_SANITIZE_FLAGS})
+endif()
+
 webos_add_compiler_flags(ALL "-DMOJ_LINUX")
 webos_add_compiler_flags(ALL "-O -ggdb -Wuninitialized -Winit-self")
 
