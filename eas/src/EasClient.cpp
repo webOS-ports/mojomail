@@ -508,6 +508,7 @@ MojErr EasClient::LoadFoldersResponse(MojObject& response, MojErr errCode)
 {
     MojLogTrace(m_log);
 
+    size_t duplicates = 0;
     if (errCode != MojErrNone) {
         MojLogError(m_log, "GetFolders failed: %d", (int)errCode);
     } else {
@@ -516,10 +517,32 @@ MojErr EasClient::LoadFoldersResponse(MojObject& response, MojErr errCode)
             for (MojObject::ConstArrayIterator it = results.arrayBegin();
                  it != results.arrayEnd(); ++it) {
                 EasFolder folder;
-                if (folder.FromDatabase(*it) == MojErrNone && !folder.GetServerId().empty()) {
+                if (folder.FromDatabase(*it) != MojErrNone || folder.GetServerId().empty()) {
+                    continue;
+                }
+                // One record per server folder. A database written by a build
+                // that did not de-duplicate FolderSync can hold several records
+                // for the same serverId; the server keeps a single sync state per
+                // collection, so syncing each of them makes every key but one
+                // invalid, over and over. Work with the last record only, which
+                // is also the one FolderSyncCommand's serverId map resolves to.
+                bool replaced = false;
+                for (size_t i = 0; i < m_folders.size(); ++i) {
+                    if (m_folders[i].GetServerId() == folder.GetServerId()) {
+                        m_folders[i] = folder;
+                        replaced = true;
+                        ++duplicates;
+                        break;
+                    }
+                }
+                if (!replaced) {
                     m_folders.push_back(folder);
                 }
             }
+        }
+        if (duplicates > 0) {
+            MojLogWarning(m_log, "Ignored %zu duplicate folder records for account %s",
+                          duplicates, m_accountIdString.c_str());
         }
         MojLogInfo(m_log, "Loaded %zu folders from db for account %s",
                    m_folders.size(), m_accountIdString.c_str());
@@ -1214,9 +1237,13 @@ void EasClient::SyncKeyInvalid(const std::string& folderId)
     MojLogWarning(m_log, "Sync key invalid for folder %s, need to re-sync",
                   folderId.c_str());
 
-    // Reset sync key for this folder and re-sync
-    // ResetFolderSyncKey(folderId);
-    // QueueSyncCommand(folderId);
+    // Forget the key in memory; SyncCommand stores "0" on the folder record. The
+    // next sync of this folder then primes the collection again.
+    for (size_t i = 0; i < m_folders.size(); ++i) {
+        if (m_folders[i].GetServerId() == folderId) {
+            m_folders[i].SetSyncKey("0");
+        }
+    }
 }
 
 void EasClient::PingNoChanges()
