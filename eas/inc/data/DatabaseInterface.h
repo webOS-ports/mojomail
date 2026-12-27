@@ -144,6 +144,39 @@ public:
     // so a partial server <Change> (e.g. read-flag only) doesn't wipe body/subject.
     virtual MojErr MergeItems(Signal::SlotRef slot, const std::vector<MojObject>& items);
 
+    // --- PIM upsync (device -> server) ---
+    // Rows of kindId in one container whose user-editable content changed, or
+    // that were deleted, since sinceRev. The scope is the property an app sets on
+    // a row it creates: "calendarId" for events, "taskListId" for tasks,
+    // "accountId" for contacts (a new row has no folderId or serverId yet).
+    // revProp is the db8 revSet the kind declares over its content properties and
+    // _del: "upsyncRev" for our event/contact kinds, "syncRev" for the
+    // com.palm.task.eas kind core-apps ships. [scope, revProp] is an index of the
+    // kind that includes deleted rows (tombstones keep their serverId), so the caller
+    // can classify add / change / delete. Paged like GetItemsByServerIds.
+    virtual MojErr GetLocalChanges(Signal::SlotRef slot, const MojChar* kindId,
+                                   const MojChar* scopeProp, const MojObject& scopeValue,
+                                   const MojChar* revProp,
+                                   MojInt64 sinceRev, const MojDbQuery::Page& page);
+
+    // The row of kindId in the container with the highest revProp among the live
+    // rows, or with includeDeleted the first row of the index read backwards.
+    // db8 keeps the deleted rows of an incDel index behind the live ones, so
+    // that second form answers with the newest deleted row when there is one and
+    // is no maximum over all rows; a caller that needs one asks both ways.
+    virtual MojErr GetMaxUpsyncRev(Signal::SlotRef slot, const MojChar* kindId,
+                                   const MojChar* scopeProp, const MojObject& scopeValue,
+                                   const MojChar* revProp, bool includeDeleted);
+
+    // Read one folder record (its "lastUpsyncRev" upload watermark, type, ...).
+    virtual MojErr GetFolderById(Signal::SlotRef slot, const MojObject& folderId);
+
+    // Persist the folder's upload watermark (merge, like UpdateFolderSyncKey).
+    // supportedSent additionally records that the collection was primed with a
+    // <Supported> list, so it is not primed again.
+    virtual MojErr UpdateFolderUpsyncRev(Signal::SlotRef slot, const MojObject& folderId,
+                                         MojInt64 upsyncRev, bool supportedSent);
+
 protected:
     MojDbServiceClient& m_dbClient;
 };

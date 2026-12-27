@@ -15,6 +15,29 @@
 			"props": [
 				{ "name": "accountId" }
 			]
+		},
+		{
+			"name": "ContactUpsync",
+			"props": [
+				{ "name": "accountId" },
+				{ "name": "upsyncRev" }
+			],
+			"incDel": true
+		}
+	],
+	"revSets": [
+		{
+			"name": "upsyncRev",
+			"props": [
+				{ "name": "_del" },
+				{ "name": "name" },
+				{ "name": "nickname" },
+				{ "name": "phoneNumbers" },
+				{ "name": "emails" },
+				{ "name": "addresses" },
+				{ "name": "note" },
+				{ "name": "organizations" }
+			]
 		}
 	]
 }

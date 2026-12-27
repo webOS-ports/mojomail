@@ -281,3 +281,76 @@ MojErr DatabaseInterface::MergeItems(Signal::SlotRef slot, const std::vector<Moj
     }
     return m_dbClient.merge(slot, items.data(), items.data() + items.size());
 }
+
+MojErr DatabaseInterface::GetLocalChanges(Signal::SlotRef slot, const MojChar* kindId,
+                                          const MojChar* scopeProp, const MojObject& scopeValue,
+                                          const MojChar* revProp,
+                                          MojInt64 sinceRev, const MojDbQuery::Page& page)
+{
+    // {scope EQ, revProp GT} is served by an index of each PIM kind that is
+    // declared incDel, so tombstones are in it. revProp names a revSet over
+    // the kind's content properties plus _del, so it moves on a local edit and on
+    // a delete, but not when we stamp bookkeeping (serverId, folderId, ...).
+    MojDbQuery query;
+    MojErr err = query.from(kindId);
+    MojErrCheck(err);
+    err = query.where(scopeProp, MojDbQuery::OpEq, scopeValue);
+    MojErrCheck(err);
+    err = query.where(revProp, MojDbQuery::OpGreaterThan, sinceRev);
+    MojErrCheck(err);
+    err = query.includeDeleted();
+    MojErrCheck(err);
+
+    query.limit(500);   // db8's max page size; the caller pages the rest
+    query.page(page);
+
+    return m_dbClient.find(slot, query);
+}
+
+MojErr DatabaseInterface::GetMaxUpsyncRev(Signal::SlotRef slot, const MojChar* kindId,
+                                          const MojChar* scopeProp, const MojObject& scopeValue,
+                                          const MojChar* revProp, bool includeDeleted)
+{
+    MojDbQuery query;
+    MojErr err = query.from(kindId);
+    MojErrCheck(err);
+    err = query.where(scopeProp, MojDbQuery::OpEq, scopeValue);
+    MojErrCheck(err);
+    // A range on revProp rather than order(revProp): db8 rejects an explicit
+    // order here ("query order not compatible with where clause"), while the
+    // range walks the same [scope, revProp] index, descending.
+    err = query.where(revProp, MojDbQuery::OpGreaterThan, (MojInt64)0);
+    MojErrCheck(err);
+    if (includeDeleted) {
+        err = query.includeDeleted();
+        MojErrCheck(err);
+    }
+    err = query.select(revProp);
+    MojErrCheck(err);
+    query.desc(true);
+    query.limit(1);
+
+    return m_dbClient.find(slot, query);
+}
+
+MojErr DatabaseInterface::GetFolderById(Signal::SlotRef slot, const MojObject& folderId)
+{
+    return GetById(slot, "com.palm.folder.eas:1", folderId);
+}
+
+MojErr DatabaseInterface::UpdateFolderUpsyncRev(Signal::SlotRef slot, const MojObject& folderId,
+                                                MojInt64 upsyncRev, bool supportedSent)
+{
+    MojObject obj;
+    MojErr err = obj.put("_id", folderId);
+    MojErrCheck(err);
+    err = obj.put("lastUpsyncRev", upsyncRev);
+    MojErrCheck(err);
+    if (supportedSent) {
+        err = obj.put("supportedSent", true);
+        MojErrCheck(err);
+    }
+
+    // merge (not put) so the folder's other properties survive.
+    return m_dbClient.merge(slot, &obj, &obj + 1);
+}

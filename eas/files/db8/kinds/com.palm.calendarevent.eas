@@ -15,6 +15,28 @@
 			"props": [
 				{ "name": "accountId" }
 			]
+		},
+		{
+			"name": "EventUpsync",
+			"props": [
+				{ "name": "calendarId" },
+				{ "name": "upsyncRev" }
+			],
+			"incDel": true
+		}
+	],
+	"revSets": [
+		{
+			"name": "upsyncRev",
+			"props": [
+				{ "name": "_del" },
+				{ "name": "subject" },
+				{ "name": "location" },
+				{ "name": "dtstart" },
+				{ "name": "dtend" },
+				{ "name": "allDay" },
+				{ "name": "note" }
+			]
 		}
 	]
 }

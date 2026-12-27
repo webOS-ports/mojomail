@@ -49,6 +49,15 @@ public:
      */
     static void SerializeToEas(const MojObject& dbObj, MojObject& easData);
 
+    /**
+     * Write a database object's fields as the children of an AirSync
+     * <ApplicationData> element (the body of a client <Add>/<Change>). The wire
+     * shape depends on the negotiated protocol version (16.0 moved Location and
+     * took UID away from the client); isAdd adds the fields a new item needs.
+     */
+    static void EncodeToWbxml(const MojObject& dbObj, class WbxmlEncoder& encoder,
+                              double protocolVersion, bool isAdd);
+
 private:
     /**
      * Parse recurrence rule

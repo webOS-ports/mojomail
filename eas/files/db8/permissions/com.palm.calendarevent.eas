@@ -15,6 +15,7 @@
 		"object": "com.palm.calendarevent.eas:1",
 		"caller": "com.palm.app.calendar",
 		"operations": {
+			"create": "allow",
 			"read": "allow",
 			"update": "allow",
 			"delete": "allow"
@@ -25,6 +26,7 @@
 		"object": "com.palm.calendarevent.eas:1",
 		"caller": "com.palm.app.enyo-calendar",
 		"operations": {
+			"create": "allow",
 			"read": "allow",
 			"update": "allow",
 			"delete": "allow"

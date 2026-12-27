@@ -49,6 +49,12 @@ public:
      */
     static void SerializeToEas(const MojObject& dbObj, MojObject& easData);
 
+    /**
+     * Write a database object's fields as the children of an AirSync
+     * <ApplicationData> element (the body of a client <Add>/<Change>).
+     */
+    static void EncodeToWbxml(const MojObject& dbObj, class WbxmlEncoder& encoder);
+
 private:
     /**
      * Convert EAS date to timestamp

@@ -249,7 +249,8 @@ namespace EasTagCode {
         AirSyncBase_ContentLocation = 0x1114,
         AirSyncBase_IsInline   = 0x1115,
         AirSyncBase_NativeBodyType = 0x1116,
-        AirSyncBase_ContentType = 0x1117
+        AirSyncBase_ContentType = 0x1117,
+        AirSyncBase_Location   = 0x1120   // 16.0+: container for DisplayName etc.
     };
 
     // ========================================================================
@@ -453,7 +454,8 @@ namespace EasTagCode {
         Calendar_StartTime              = 0x0427,
         Calendar_UID                    = 0x0428,
         Calendar_AttendeeStatus         = 0x0429,
-        Calendar_AttendeeType           = 0x042A
+        Calendar_AttendeeType           = 0x042A,
+        Calendar_ClientUid              = 0x043C   // 16.0+
     };
 
     // ========================================================================

@@ -280,7 +280,7 @@ void EasClient::SyncAccount()
     }
 }
 
-void EasClient::SyncFolder(const MojObject& folderId)
+void EasClient::SyncFolder(const MojObject& folderId, bool reset)
 {
     MojLogTrace(m_log);
 
@@ -298,6 +298,11 @@ void EasClient::SyncFolder(const MojObject& folderId)
             MojRefCountedPtr<SyncCommand> cmd(new SyncCommand(*this, m_folders[i].GetId()));
             cmd->SetFolderServerId(m_folders[i].GetServerId());
             cmd->SetCollectionClass(m_folders[i].GetCollectionClass());
+            if (reset) {
+                // Download the collection again from the start; the items are
+                // merged onto the stored rows by serverId.
+                m_folders[i].SetSyncKey("0");
+            }
             cmd->SetSyncKey(m_folders[i].GetSyncKey());
             if (m_account) {
                 cmd->SetFilterType(SyncCommand::FilterTypeForDays(m_account->GetSyncWindow()));

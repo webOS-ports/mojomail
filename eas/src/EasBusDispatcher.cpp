@@ -656,7 +656,9 @@ MojErr EasBusDispatcher::SyncFolder(MojServiceMessage* msg, MojObject& payload)
     }
 
     MojRefCountedPtr<EasClient> client = GetOrCreateClient(accountId);
-    client->SyncFolder(folderId);
+    bool reset = false;
+    payload.get("reset", reset);
+    client->SyncFolder(folderId, reset);
 
     MojObject reply;
     reply.putBool("returnValue", true);

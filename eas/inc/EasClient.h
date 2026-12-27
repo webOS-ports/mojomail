@@ -120,7 +120,9 @@ public:
 
     // Sync operations
     void SyncAccount();
-    void SyncFolder(const MojObject& folderId);
+    // reset: forget the folder's sync key first, so everything in the sync
+    // window is downloaded again.
+    void SyncFolder(const MojObject& folderId, bool reset = false);
     void StartPing();
     void StopPing();
 

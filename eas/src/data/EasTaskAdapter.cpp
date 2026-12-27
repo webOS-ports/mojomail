@@ -17,10 +17,13 @@
 // LICENSE@@@
 
 #include "data/EasTaskAdapter.h"
+#include "wbxml/WbxmlEncoder.h"
+#include "wbxml/EasTagCode.h"
+#include <cstdio>
 #include <ctime>
 #include <cstring>
 
-const char* const EasTaskAdapter::EAS_TASK_KIND = "com.palm.task:1";
+const char* const EasTaskAdapter::EAS_TASK_KIND = "com.palm.task.eas:1";
 const char* const EasTaskAdapter::SERVER_ID = "serverId";
 
 EasTaskAdapter::EasTaskAdapter()
@@ -55,7 +58,7 @@ void EasTaskAdapter::ParseFromEas(const MojObject& easData, MojObject& dbObj)
     // Body/notes
     MojString body;
     if (easData.get("body", body, found) == MojErrNone && found) {
-        dbObj.putString("note", body.data());
+        dbObj.putString("notes", body.data());
     }
 
     // Due date
@@ -152,7 +155,7 @@ void EasTaskAdapter::SerializeToEas(const MojObject& dbObj, MojObject& easData)
 
     // Notes
     MojString note;
-    if (dbObj.get("note", note, found) == MojErrNone && found) {
+    if (dbObj.get("notes", note, found) == MojErrNone && found) {
         easData.putString("body", note.data());
     }
 
@@ -286,5 +289,117 @@ int EasTaskAdapter::ConvertPriority(int priority)
         case 1: return 2;  // High -> high
         case 3: return 0;  // Low  -> low
         default: return 1; // Normal -> normal
+    }
+}
+
+namespace {
+
+// [MS-ASTASK] dates use the extended ISO 8601 form (yyyy-MM-ddTHH:mm:ss.fffZ),
+// unlike the Calendar class's compact form. Each date travels twice: the UTC
+// instant (Utc*Date) and the same instant as local wall-clock time (*Date).
+std::string FormatTaskDate(MojInt64 timestampMs, bool localTime)
+{
+    time_t secs = static_cast<time_t>(timestampMs / 1000);
+    struct tm tm;
+    if (localTime) {
+        localtime_r(&secs, &tm);
+    } else {
+        gmtime_r(&secs, &tm);
+    }
+
+    char buf[96];
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.000Z",
+             tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+             tm.tm_hour, tm.tm_min, tm.tm_sec);
+    return buf;
+}
+
+}  // namespace
+
+namespace {
+
+// A note stored by an earlier build that asked the server for HTML bodies. It
+// is markup, not what the user typed, and must not be uploaded as plain text.
+bool IsMarkup(const MojString& text)
+{
+    const char* p = text.data();
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        ++p;
+    }
+    return *p == '<';
+}
+
+}  // namespace
+
+void EasTaskAdapter::EncodeToWbxml(const MojObject& dbObj, WbxmlEncoder& encoder)
+{
+    bool found = false;
+
+    // Note text travels as an AirSyncBase Body (plain text) in protocol 12.0+.
+    MojString note;
+    if (dbObj.get("notes", note, found) == MojErrNone && found && !note.empty() &&
+        !IsMarkup(note)) {
+        encoder.StartTag(EasTagCode::AirSyncBase_Body);
+        encoder.TextInt(EasTagCode::AirSyncBase_Type, 1);
+        encoder.Text(EasTagCode::AirSyncBase_Data, note.data());
+        encoder.EndTag(EasTagCode::AirSyncBase_Body);
+    }
+
+    // The Tasks app edits "subject"; "summary" is a copy ParseFromEas also keeps.
+    MojString title;
+    if (dbObj.get("subject", title, found) != MojErrNone || !found || title.empty()) {
+        found = false;
+        if (dbObj.get("summary", title, found) != MojErrNone || !found) {
+            title.clear();
+        }
+    }
+    if (!title.empty()) {
+        encoder.Text(EasTagCode::Tasks_Subject, title.data());
+    }
+
+    // Priority (webOS integer enum: 1=High, 2=Normal, 3=Low)
+    MojInt64 priority = 2;
+    dbObj.get("priority", priority);
+    encoder.TextInt(EasTagCode::Tasks_Importance, ConvertPriority(static_cast<int>(priority)));
+
+    MojInt64 startDate = 0;
+    if (dbObj.get("startDate", startDate) && startDate > 0) {
+        encoder.Text(EasTagCode::Tasks_UtcStartDate, FormatTaskDate(startDate, false));
+        encoder.Text(EasTagCode::Tasks_StartDate, FormatTaskDate(startDate, true));
+    }
+
+    MojInt64 dueDate = 0;
+    if (dbObj.get("dueDate", dueDate) && dueDate > 0) {
+        encoder.Text(EasTagCode::Tasks_UtcDueDate, FormatTaskDate(dueDate, false));
+        encoder.Text(EasTagCode::Tasks_DueDate, FormatTaskDate(dueDate, true));
+    }
+
+    // Complete is required; DateCompleted is required whenever Complete is 1.
+    bool completed = false;
+    dbObj.get("completed", completed);
+    encoder.TextInt(EasTagCode::Tasks_Complete, completed ? 1 : 0);
+    if (completed) {
+        MojInt64 completedDate = 0;
+        if (!dbObj.get("completedDate", completedDate) || completedDate <= 0) {
+            completedDate = static_cast<MojInt64>(time(NULL)) * 1000;
+        }
+        encoder.Text(EasTagCode::Tasks_DateCompleted, FormatTaskDate(completedDate, false));
+    }
+
+    MojObject categories;
+    if (dbObj.get("categories", categories) && categories.type() == MojObject::TypeArray &&
+        categories.size() > 0) {
+        encoder.StartTag(EasTagCode::Tasks_Categories);
+        for (MojObject::ConstArrayIterator it = categories.arrayBegin();
+             it != categories.arrayEnd(); ++it) {
+            if (it->type() != MojObject::TypeString) {
+                continue;
+            }
+            MojString category;
+            if (it->stringValue(category) == MojErrNone && !category.empty()) {
+                encoder.Text(EasTagCode::Tasks_Category, category.data());
+            }
+        }
+        encoder.EndTag(EasTagCode::Tasks_Categories);
     }
 }

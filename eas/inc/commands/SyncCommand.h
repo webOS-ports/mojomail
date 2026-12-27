@@ -107,6 +107,64 @@ private:
     void GenerateOptions(class WbxmlEncoder& encoder);
     void GenerateLocalChanges(class WbxmlEncoder& encoder);
 
+    // --- PIM upsync (device -> server) -------------------------------------
+    // True for the classes we upload local changes for (Calendar/Contacts/Tasks).
+    bool IsPimUpsyncClass() const;
+    // Kick off the async gather of local Adds/Changes/Deletes: read the folder's
+    // last-upload watermark, then query rows whose content changed (or that were
+    // deleted) since it. On completion, builds and sends the Sync request.
+    void GatherLocalChanges();
+    MojErr GetWatermarkResponse(MojObject& response, MojErr errCode);
+    // With the folder record read and a real sync key in hand: gather the local
+    // changes (or prime again with <Supported> first), then send the request.
+    void GatherOrSend();
+    // The gather is scoped by the container an app files a new row under (see
+    // UpsyncScope); resolve the account's calendar / task list first if needed.
+    void ResolveScopeAndGather();
+    MojErr GetScopeResponse(MojObject& response, MojErr errCode);
+    void StartLocalChangesQuery();
+    MojErr GatherLocalChangesResponse(MojObject& response, MojErr errCode);
+    // Property/value that scopes this class's rows for the gather: calendarId,
+    // taskListId or accountId. False while the container is still unknown.
+    bool UpsyncScope(const MojChar*& propOut, MojObject& valueOut) const;
+    // Name of the kind's revSet that tracks local content changes.
+    const MojChar* UpsyncRevProp() const;
+    // Contacts are primed with a <Supported> list so the properties this client
+    // does not model survive a <Change> from it.
+    bool NeedsSupported() const;
+    void EncodeApplicationData(const MojObject& dbObj, class WbxmlEncoder& encoder, bool isAdd);
+    // The server refused the whole request while it carried local changes: step
+    // the watermark over them so one bad item cannot stall the folder for good.
+    // Returns true when a write was issued; the command then fails from
+    // FailAfterWriteResponse() instead of at once.
+    // The server no longer knows our sync key: store "0" so the next sync primes
+    // the collection again (items are merged onto the stored rows by serverId).
+    bool ResetInvalidSyncKey(const char* failureText);
+    MojErr FailAfterWriteResponse(MojObject& response, MojErr errCode);
+    // Build the WBXML Sync request and send it (the path Run() takes once any
+    // local-change gather has finished, and directly for non-PIM / initial sync).
+    void BuildAndSendRequest();
+    // After the server acks our uploaded Adds (<Responses>), stamp the returned
+    // ServerIds onto the matching local rows so later syncs treat them as Changes.
+    void StampUploadedServerIds();
+    MojErr StampServerIdsResponse(MojObject& response, MojErr errCode);
+    // Advance the folder's upload watermark past everything written this cycle
+    // (our own downsync writes included) so none of it re-uploads next time.
+    void FinalizeUpsyncWatermark();
+    MojErr GetMaxUpsyncRevResponse(MojObject& response, MojErr errCode);
+    MojErr GetMaxDeletedRevResponse(MojObject& response, MojErr errCode);
+    void DropResentAdds();
+    void TakeUploadSlice();
+    void SendNextUploadRequest();
+    bool ContinueUpload();
+    bool RetryRefusedUpload();
+    MojErr UpdateFolderUpsyncRevResponse(MojObject& response, MojErr errCode);
+    // Report the results to the client and complete. For the PIM classes this
+    // runs only after the watermark is stored: the client may queue the next
+    // window at once, and that command must not see this one's own writes as
+    // local changes.
+    void FinishSync();
+
     void ProcessSyncResponse();
 
     // db8 persistence, fired from ProcessSyncResponse before notifying the client
@@ -167,10 +225,42 @@ private:
     std::vector<MojObject>      m_serverChanges;
     std::vector<std::string>    m_serverDeletes;
 
-    // Pending local changes to upload
+    // Pending local changes to upload. Each entry carries what GenerateLocalChanges
+    // needs: adds {clientId, dbObj}, changes {serverId, dbObj}, deletes {serverId}.
     std::vector<MojObject>  m_localAdds;
     std::vector<MojObject>  m_localChanges;
     std::vector<MojObject>  m_localDeletes;
+
+    // The gathered changes not sent yet. m_local* above is the part that goes
+    // in the request being built: at most m_uploadBatch items.
+    std::vector<MojObject>  m_pendingAdds;
+    std::vector<MojObject>  m_pendingChanges;
+    std::vector<MojObject>  m_pendingDeletes;
+    size_t                  m_uploadBatch;
+    size_t                  m_uploadsSkipped;
+
+    // PIM upsync state
+    bool                m_localChangesGathered;   // gather runs once per command
+    bool                m_upsyncEnabled;          // a watermark existed, so we gathered
+    MojInt64            m_upsyncWatermark;         // folder lastUpsyncRev read at gather
+    MojDbQuery::Page    m_localChangesPage;        // paging cursor for the gather
+    MojInt64            m_maxGatheredRev;          // highest upsyncRev the gather saw
+    MojInt64            m_maxStoredRev;            // highest upsyncRev found when finalizing
+    bool                m_isDefaultFolder;         // the class's default folder (new rows go here)
+    bool                m_upsyncEligible;          // a real PIM folder (not e.g. the RI cache)
+    bool                m_folderInfoLoaded;        // folder record read (watermark, type)
+    bool                m_supportedStored;         // folder record says <Supported> was sent
+    bool                m_sentSupported;           // this command primed with <Supported>
+    bool                m_completeDeferred;        // FinishSync() waits for the watermark
+    bool                m_finished;                // FinishSync() ran
+    bool                m_uploadUnacknowledged;    // empty reply to a request with local changes
+    std::string         m_pendingFailureText;      // see FailAfterWriteResponse()
+    // <ClientId> -> local _id, so a server <Responses><Add> can stamp ServerId back.
+    std::map<std::string, MojObject>    m_clientIdToId;
+    // <ClientId> -> ServerId parsed from the response's <Responses><Add>.
+    std::map<std::string, std::string>  m_addResponses;
+    // ClientIds of Adds the server answered with Status 7: it has the item already
+    std::vector<std::string>            m_addConflicts;
 
     // Task list resolution (Tasks class only)
     MojObject           m_taskListId;        // undefined until resolved
@@ -183,6 +273,7 @@ private:
     // Dedup: resolved once per save; holds the existing serverId->_id mapping found
     // in this folder so matching upserts become merges instead of duplicate creates.
     bool                m_existingIdsResolved;
+    bool                m_existingIdsComplete;     // the map holds every row of the collection
     std::map<std::string, MojObject>  m_existingIds;
     MojDbQuery::Page    m_existingIdsPage;   // paging cursor for the dedup lookup
 
@@ -195,6 +286,15 @@ private:
     MojDbClient::Signal::Slot<SyncCommand>  m_createCalendarSlot;
     MojDbClient::Signal::Slot<SyncCommand>  m_updateFolderSyncKeySlot;
     MojDbClient::Signal::Slot<SyncCommand>  m_getExistingIdsSlot;
+    MojDbClient::Signal::Slot<SyncCommand>  m_getWatermarkSlot;
+    MojDbClient::Signal::Slot<SyncCommand>  m_getScopeSlot;
+    MojDbClient::Signal::Slot<SyncCommand>  m_getMaxDeletedRevSlot;
+    MojDbClient::Signal::Slot<SyncCommand>  m_failAfterWriteSlot;
+    MojDbClient::Signal::Slot<SyncCommand>  m_getLocalChangesSlot;
+    MojDbClient::Signal::Slot<SyncCommand>  m_stampServerIdsSlot;
+    MojDbClient::Signal::Slot<SyncCommand>  m_dropResentAddsSlot;
+    MojDbClient::Signal::Slot<SyncCommand>  m_getMaxUpsyncRevSlot;
+    MojDbClient::Signal::Slot<SyncCommand>  m_updateUpsyncRevSlot;
 };
 
 #endif /* SYNCCOMMAND_H_ */
