@@ -191,7 +191,8 @@ TEST_P(SyncUploadTest, NothingAtOrBelowTheWatermarkIsSent)
 
 	ASSERT_EQ(1u, command->Requests().size());
 	EXPECT_FALSE(command->Request(0).hasCommands);
-	EXPECT_EQ(1u, f.db->CallCount("GetLocalChanges"));
+	// Once to gather, once at the end to look for changes made meanwhile.
+	EXPECT_EQ(2u, f.db->CallCount("GetLocalChanges"));
 	EXPECT_FALSE(f.db->Has(local, "serverId"));
 	ExpectCompletedOnce(f);
 }
@@ -201,16 +202,28 @@ TEST_P(SyncUploadTest, FolderWithoutWatermarkUploadsNothingAndGetsOne)
 	SyncFixture f(GetParam());
 	f.AddFolder(-1);
 	f.AddContainer();
-	f.AddLocal("waiting");
+	const MojObject waiting = f.AddLocal("waiting");
+	f.AddSynced("from the server", "s-1");
 	ASSERT_FALSE(f.db->Has(f.folderId, "lastUpsyncRev"));
 
 	TestSyncCommandPtr command = f.Sync("K1");
 
 	ASSERT_EQ(1u, command->Requests().size());
 	EXPECT_FALSE(command->Request(0).hasCommands);
-	EXPECT_EQ(0u, f.db->CallCount("GetLocalChanges"));
 	EXPECT_TRUE(f.db->Has(f.folderId, "lastUpsyncRev"));
 	ExpectCompletedOnce(f);
+
+	// The same for every class: the row made here before the folder had a
+	// watermark goes up with the next sync, the one that came from the server
+	// does not.
+	TestSyncCommandPtr next = f.Sync("K2");
+	ASSERT_EQ(1u, next->Request(0).Changes());
+	ASSERT_EQ(1u, next->Request(0).adds.size());
+	EXPECT_EQ(IdOf(waiting), next->Request(0).adds[0]);
+	EXPECT_EQ("srv-" + IdOf(waiting), f.db->String(waiting, "serverId"));
+
+	TestSyncCommandPtr last = f.Sync("K3");
+	EXPECT_FALSE(last->Request(0).hasCommands);
 }
 
 TEST_P(SyncUploadTest, PrimingRequestCarriesNoChangesTheNextOneDoes)
@@ -260,6 +273,34 @@ TEST_P(SyncUploadTest, UserCreatedFolderUploadsOnlyItsOwnRows)
 	ExpectCompletedOnce(f);
 }
 
+TEST_P(SyncUploadTest, UserCreatedFolderDoesNotListAnotherFoldersNewRow)
+{
+	// A row made while a user-created folder syncs has no folder yet, so it is
+	// the default folder's: this one must not keep it as changed meanwhile.
+	SyncFixture f(GetParam());
+	const int type = f.cls == "Calendar" ? 13 : f.cls == "Contacts" ? 14 : 15;
+	f.AddFolder(0, type);
+	f.AddContainer();
+	f.AddSynced("mine", "s-mine");
+	f.MarkUploaded();
+
+	TestSyncCommandPtr first = f.Sync("K1", [&](const SyncRequest& request, size_t n) {
+		f.AddLocal("new meanwhile, no folder yet");
+		return AcceptAll(request, n);
+	});
+	EXPECT_FALSE(first->Request(0).hasCommands);
+
+	MojObject pending;
+	ASSERT_TRUE(f.db->Row(f.folderId).get("upsyncPendingIds", pending));
+	EXPECT_EQ(0u, pending.size());
+	EXPECT_EQ(f.db->MaxOf(f.Kind(), f.RevProp()), f.Watermark());
+
+	const size_t readsById = f.db->CallCount("GetItemsByIds");
+	TestSyncCommandPtr second = f.Sync("K2");
+	EXPECT_FALSE(second->Request(0).hasCommands);
+	EXPECT_EQ(readsById, f.db->CallCount("GetItemsByIds"));
+}
+
 TEST(SyncUploadGatherTest, RecipientCacheFolderNeverUploads)
 {
 	SyncFixture f("Contacts");
@@ -306,8 +347,9 @@ TEST_P(SyncUploadTest, GatherReadsEveryPage)
 
 	TestSyncCommandPtr command = f.Sync("K1");
 
-	// Each page is asked for from the handler of the one before, on one slot.
-	EXPECT_EQ(3u, f.db->CallCount("GetLocalChanges"));
+	// Each page is asked for from the handler of the one before, on one slot;
+	// three pages to gather and three to look for changes made meanwhile.
+	EXPECT_EQ(6u, f.db->CallCount("GetLocalChanges"));
 	EXPECT_EQ(5u, command->Request(0).adds.size());
 	EXPECT_EQ(5u, f.LiveRows().size());
 	ExpectCompletedOnce(f);
@@ -474,6 +516,220 @@ TEST_P(SyncUploadTest, ConflictOptionOnlyWithLocalChanges)
 // ---------------------------------------------------------------------------
 // Batches
 // ---------------------------------------------------------------------------
+
+TEST_P(SyncUploadTest, EditMadeWhileSyncingIsUploadedByTheNextSync)
+{
+	// The row is edited after it was read for the upload and before the sync
+	// has stored its watermark. The server got the first version.
+	SyncFixture f(GetParam());
+	SetUpUploading(f);
+	const MojObject created = f.AddLocal("first version");
+
+	TestSyncCommandPtr first = f.Sync("K1", [&](const SyncRequest& request, size_t n) {
+		f.Retitle(created, "edited meanwhile");
+		return AcceptAll(request, n);
+	});
+	ASSERT_EQ(1u, first->Request(0).adds.size());
+	const std::string serverId = "srv-" + IdOf(created);
+	EXPECT_EQ(serverId, f.db->String(created, "serverId"));
+	// The watermark is past the edit all the same; the folder names the row.
+	EXPECT_EQ(f.db->MaxOf(f.Kind(), f.RevProp()), f.Watermark());
+
+	TestSyncCommandPtr second = f.Sync("K2");
+	ASSERT_EQ("C", second->Request(0).order);
+	EXPECT_EQ(serverId, second->Request(0).changes[0]);
+	const WbxmlNode* data = second->Request(0).ChangeData(serverId);
+	ASSERT_TRUE(data != NULL);
+	EXPECT_NE(std::string::npos, data->Text(f.TitleTag()).find("edited meanwhile"));
+
+	TestSyncCommandPtr third = f.Sync("K3");
+	EXPECT_FALSE(third->Request(0).hasCommands);
+	ExpectCompletedOnce(f, 3);
+}
+
+TEST_P(SyncUploadTest, EditOfAnotherRowWhileSyncingIsUploadedByTheNextSync)
+{
+	// Nothing to upload when the sync starts; a synced row is edited while the
+	// server's changes are being stored, which moves the highest revision past it.
+	SyncFixture f(GetParam());
+	f.AddFolder(0);
+	f.AddContainer();
+	const MojObject edited = f.AddSynced("as synced", "s-edited");
+	f.AddSynced("other", "s-other");
+	f.MarkUploaded();
+	const SyncReply::Fields fields = Field(f.TitleTag(), "changed on the server");
+
+	TestSyncCommandPtr first = f.Sync("K1", [&](const SyncRequest& request, size_t n) {
+		f.Retitle(edited, "edited meanwhile");
+		SyncReply reply = AcceptAll(request, n);
+		reply.Change("s-other", fields);
+		return reply;
+	});
+	EXPECT_FALSE(first->Request(0).hasCommands);
+
+	TestSyncCommandPtr second = f.Sync("K2");
+	ASSERT_FALSE(second->Request(0).changes.empty());
+	EXPECT_EQ("s-edited", second->Request(0).changes[0]);
+	EXPECT_TRUE(second->Request(0).adds.empty());
+	EXPECT_TRUE(second->Request(0).deletes.empty());
+
+	TestSyncCommandPtr third = f.Sync("K3");
+	EXPECT_FALSE(third->Request(0).hasCommands);
+}
+
+TEST_P(SyncUploadTest, DeleteMadeWhileSyncingIsUploadedByTheNextSync)
+{
+	SyncFixture f(GetParam());
+	f.AddFolder(0);
+	f.AddContainer();
+	const MojObject removed = f.AddSynced("removed meanwhile", "s-removed");
+	f.AddSynced("gone on the server", "s-gone");
+	f.MarkUploaded();
+
+	TestSyncCommandPtr first = f.Sync("K1", [&](const SyncRequest& request, size_t n) {
+		f.db->Delete(removed);
+		SyncReply reply = AcceptAll(request, n);
+		reply.Delete("s-gone");
+		return reply;
+	});
+	EXPECT_FALSE(first->Request(0).hasCommands);
+	EXPECT_EQ(0u, f.LiveRows().size());
+
+	// Ours goes up; the one the server deleted is not sent back to it.
+	TestSyncCommandPtr second = f.Sync("K2");
+	ASSERT_EQ("D", second->Request(0).order);
+	EXPECT_EQ("s-removed", second->Request(0).deletes[0]);
+}
+
+TEST_P(SyncUploadTest, SyncWithoutOtherChangesStoresTheHighestRevision)
+{
+	// The check for changes made meanwhile must not hold the watermark back
+	// for this sync's own writes, or they would go up again every time.
+	SyncFixture f(GetParam());
+	f.AddFolder(0);
+	f.AddContainer();
+	f.AddSynced("changed on the server", "s-1");
+	f.AddSynced("deleted on the server", "s-2");
+	f.MarkUploaded();
+	f.AddLocal("created");
+	const SyncReply::Fields fields = Field(f.TitleTag(), "new title");
+
+	TestSyncCommandPtr first = f.Sync("K1", [&](const SyncRequest& request, size_t n) {
+		SyncReply reply = AcceptAll(request, n);
+		reply.Add("s-new", fields).Change("s-1", fields).Delete("s-2");
+		return reply;
+	});
+	EXPECT_EQ(f.db->MaxOf(f.Kind(), f.RevProp()), f.Watermark());
+
+	TestSyncCommandPtr second = f.Sync("K2");
+	EXPECT_FALSE(second->Request(0).hasCommands);
+}
+
+TEST_P(SyncUploadTest, ChangeInALaterReplyUpdatesTheRowAnEarlierOneCreated)
+{
+	// More than one request in a command: the server adds an item in its
+	// first reply and changes it in the second.
+	SyncFixture f(GetParam());
+	SetUpUploading(f);
+	for (int i = 0; i < 60; ++i) {
+		f.AddLocal(Numbered("row", i));
+	}
+	const SyncReply::Fields added = Field(f.TitleTag(), "as added");
+	const SyncReply::Fields changed = Field(f.TitleTag(), "as changed");
+
+	TestSyncCommandPtr command = f.Sync("K1", [&](const SyncRequest& request, size_t n) {
+		SyncReply reply = AcceptAll(request, n);
+		if (n == 0) {
+			reply.Add("s-new", added);
+		} else {
+			reply.Change("s-new", changed);
+		}
+		return reply;
+	});
+
+	ASSERT_EQ(2u, command->Requests().size());
+	const std::vector<MojObject> rows = f.LiveRows();
+	EXPECT_EQ(61u, rows.size());
+	size_t found = 0;
+	for (size_t i = 0; i < rows.size(); ++i) {
+		MojObject id;
+		ASSERT_TRUE(rows[i].get("_id", id));
+		if (f.db->String(id, "serverId") == "s-new") {
+			++found;
+			EXPECT_NE(std::string::npos, f.Title(id).find("as changed"));
+		}
+	}
+	EXPECT_EQ(1u, found);
+	ExpectCompletedOnce(f);
+}
+
+TEST_P(SyncUploadTest, RowsChangedWhileSyncingSurviveAFailedSync)
+{
+	// The sync after the edit cannot read the rows, the one after that can.
+	SyncFixture f(GetParam());
+	f.AddFolder(0);
+	f.AddContainer();
+	const MojObject edited = f.AddSynced("as synced", "s-edited");
+	const MojObject removed = f.AddSynced("removed meanwhile", "s-removed");
+	f.MarkUploaded();
+	f.Sync("K1", [&](const SyncRequest& request, size_t n) {
+		f.Retitle(edited, "edited meanwhile");
+		f.db->Delete(removed);
+		return AcceptAll(request, n);
+	});
+
+	f.db->FailNext("GetItemsByIds", MojErrInternal);
+	TestSyncCommandPtr second = f.Sync("K2");
+	EXPECT_FALSE(second->Request(0).hasCommands);
+
+	TestSyncCommandPtr third = f.Sync("K3");
+	EXPECT_EQ("CD", third->Request(0).order);
+
+	TestSyncCommandPtr fourth = f.Sync("K4");
+	EXPECT_FALSE(fourth->Request(0).hasCommands);
+}
+
+TEST_P(SyncUploadTest, TooManyRowsToNameHoldTheWatermarkBack)
+{
+	// A first sync onto a collection with more local rows than the folder
+	// record can list: the watermark stays below them, and they all go up.
+	SyncFixture f(GetParam());
+	f.AddFolder(-1);
+	f.AddContainer();
+	for (int i = 0; i < 401; ++i) {
+		f.AddLocal(Numbered("row", i));
+	}
+
+	TestSyncCommandPtr first = f.Sync("K1");
+	EXPECT_FALSE(first->Request(0).hasCommands);
+	EXPECT_LT(f.Watermark(), f.db->MaxOf(f.Kind(), f.RevProp()));
+
+	TestSyncCommandPtr second = f.Sync("K2");
+	size_t adds = 0;
+	for (size_t i = 0; i < second->Requests().size(); ++i) {
+		adds += second->Request(i).adds.size();
+	}
+	EXPECT_EQ(401u, adds);
+
+	TestSyncCommandPtr third = f.Sync("K3");
+	EXPECT_FALSE(third->Request(0).hasCommands);
+}
+
+TEST_P(SyncUploadTest, WatermarkStaysWhenTheChangedRowsCannotBeReadAgain)
+{
+	SyncFixture f(GetParam());
+	SetUpUploading(f);
+	const MojInt64 before = f.Watermark();
+	f.AddLocal("created");
+
+	TestSyncCommandPtr command = f.Sync("K1", [&](const SyncRequest& request, size_t n) {
+		f.db->FailNext("GetLocalChanges", MojErrInternal);
+		return AcceptAll(request, n);
+	});
+
+	EXPECT_EQ(before, f.Watermark());
+	ExpectCompletedOnce(f);
+}
 
 TEST_P(SyncUploadTest, ChangesGoOutFiftyToARequest)
 {

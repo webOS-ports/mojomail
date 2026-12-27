@@ -39,6 +39,10 @@ MojLogger SyncCommand::s_log("com.palm.eas.command.sync");
 
 namespace {
 // Local changes sent in one Sync request.
+// How many rows changed during a sync the folder record names for the next
+// one; a find by _id returns at most 500 rows.
+static const size_t kMaxPendingRows = 400;
+
 #ifndef EAS_UPLOAD_BATCH
 #define EAS_UPLOAD_BATCH 50
 #endif
@@ -959,12 +963,19 @@ SyncCommand::SyncCommand(EasClient& client, const MojObject& folderId)
     , m_finished(false)
     , m_uploadUnacknowledged(false)
     , m_gatherFailed(false)
+    , m_scopeOnly(false)
+    , m_writesPending(0)
+    , m_waitingForWrites(false)
+    , m_newWatermark(0)
+    , m_otherChangeRev(0)
+    , m_otherChangedIds(MojObject::TypeArray)
+    , m_otherDeletedServerIds(MojObject::TypeArray)
     , m_taskListResolved(false)
     , m_calendarResolved(false)
     , m_existingIdsResolved(false)
     , m_existingIdsComplete(false)
     , m_putItemsSlot(this, &SyncCommand::PutItemsResponse)
-    , m_mergeItemsSlot(this, &SyncCommand::PutItemsResponse)
+    , m_mergeItemsSlot(this, &SyncCommand::MergeItemsResponse)
     , m_deleteItemsSlot(this, &SyncCommand::DeleteItemsResponse)
     , m_getTaskListSlot(this, &SyncCommand::GetTaskListResponse)
     , m_createTaskListSlot(this, &SyncCommand::CreateTaskListResponse)
@@ -981,6 +992,8 @@ SyncCommand::SyncCommand(EasClient& client, const MojObject& folderId)
     , m_dropResentAddsSlot(this, &SyncCommand::StampServerIdsResponse)
     , m_getMaxUpsyncRevSlot(this, &SyncCommand::GetMaxUpsyncRevResponse)
     , m_updateUpsyncRevSlot(this, &SyncCommand::UpdateFolderUpsyncRevResponse)
+    , m_scanSlot(this, &SyncCommand::ScanForOtherChangesResponse)
+    , m_getPendingRowsSlot(this, &SyncCommand::GetPendingRowsResponse)
 {
     // (slots declared last in the header, initialized last here too — matches
     // declaration order, avoids a -Wreorder warning)
@@ -1114,6 +1127,22 @@ MojErr SyncCommand::GetWatermarkResponse(MojObject& response, MojErr errCode)
                 m_upsyncEnabled = true;
             }
             folder.get("supportedSent", supportedSent);
+
+            // Changes the sync before this one could not put above the watermark.
+            MojObject list;
+            if (m_upsyncEnabled && folder.get("upsyncPendingIds", list)) {
+                for (MojObject::ConstArrayIterator it = list.arrayBegin(); it != list.arrayEnd(); ++it) {
+                    m_pendingIds.push_back(*it);
+                }
+            }
+            if (m_upsyncEnabled && folder.get("upsyncPendingDeletes", list)) {
+                for (MojObject::ConstArrayIterator it = list.arrayBegin(); it != list.arrayEnd(); ++it) {
+                    MojString serverId;
+                    if (it->stringValue(serverId) == MojErrNone && !serverId.empty()) {
+                        m_pendingDeleteServerIds.push_back(std::string(serverId.data()));
+                    }
+                }
+            }
         }
     }
 
@@ -1146,14 +1175,16 @@ void SyncCommand::GatherOrSend()
 
     m_localChangesGathered = true;
 
-    if (!m_upsyncEnabled) {
-        // Not an upload folder, or no watermark yet. In the latter case all that
-        // is stored so far came from the server: this sync establishes the
-        // watermark and local changes upload from the next one.
-        BuildAndSendRequest();
+    if (!m_upsyncEnabled && !m_upsyncEligible) {
+        BuildAndSendRequest();      // not an upload folder
         return;
     }
 
+    // Without a watermark nothing is gathered: this sync establishes it and
+    // local changes upload from the next one. The container is looked up all
+    // the same, so that the end of the sync can tell which of the rows under
+    // it were made here (see ScanForOtherChanges).
+    m_scopeOnly = !m_upsyncEnabled;
     ResolveScopeAndGather();
 }
 
@@ -1227,7 +1258,7 @@ void SyncCommand::StartLocalChangesQuery()
     const MojChar* kind = CollectionKind();
     const MojChar* scopeProp = NULL;
     MojObject scopeValue;
-    if (!db || !kind || !UpsyncScope(scopeProp, scopeValue)) {
+    if (m_scopeOnly || !db || !kind || !UpsyncScope(scopeProp, scopeValue)) {
         BuildAndSendRequest();
         return;
     }
@@ -1242,6 +1273,7 @@ void SyncCommand::StartLocalChangesQuery()
         m_localChanges.clear();
         m_localDeletes.clear();
         m_clientIdToId.clear();
+        m_ownRevs.clear();
         m_gatherFailed = true;
         BuildAndSendRequest();
     }
@@ -1267,66 +1299,71 @@ MojErr SyncCommand::GatherLocalChangesResponse(MojObject& response, MojErr errCo
     if (response.get("results", results)) {
         for (MojObject::ConstArrayIterator it = results.arrayBegin();
              it != results.arrayEnd(); ++it) {
-            const MojObject& row = *it;
-
-            MojObject id;
-            if (!row.get("_id", id)) {
-                continue;
-            }
-
-            MojInt64 rev = 0;
-            if (row.get(UpsyncRevProp(), rev) && rev > m_maxGatheredRev) {
-                m_maxGatheredRev = rev;
-            }
-
-            // The container can hold rows of more than one server folder. A row
-            // already tied to another folder is that folder's to upload; a row an
-            // app just created has no folder yet and goes to the default one.
-            MojObject rowFolder;
-            const bool hasFolder = row.get("folderId", rowFolder) && !rowFolder.undefined() &&
-                                   !rowFolder.null();
-            if (hasFolder ? (rowFolder != m_folderId) : !m_isDefaultFolder) {
-                continue;
-            }
-
-            bool deleted = false;
-            row.get("_del", deleted);
-
-            MojString serverId;
-            bool haveServerId = false;
-            if (row.get("serverId", serverId, haveServerId) != MojErrNone || serverId.empty()) {
-                haveServerId = false;
-            }
-
-            MojObject entry;
-            if (deleted) {
-                if (!haveServerId) {
-                    continue;  // created and deleted here; the server never saw it
-                }
-                entry.putString("serverId", serverId.data());
-                m_localDeletes.push_back(entry);
-            } else if (haveServerId) {
-                entry.putString("serverId", serverId.data());
-                entry.put("dbObj", row);
-                m_localChanges.push_back(entry);
-            } else {
-                // The row's _id doubles as the ClientId: unique, and the same on
-                // a retry of the same Add.
-                MojString clientId;
-                if (id.stringValue(clientId) != MojErrNone || clientId.empty()) {
-                    continue;
-                }
-                entry.putString("clientId", clientId.data());
-                entry.put("dbObj", row);
-                m_localAdds.push_back(entry);
-                m_clientIdToId[std::string(clientId.data())] = id;
-            }
+            TakeLocalRow(*it);
         }
     }
 
     if (DatabaseAdapter::GetNextPage(response, m_localChangesPage)) {
         StartLocalChangesQuery();   // resumes here, or builds the request on failure
         return MojErrNone;
+    }
+
+    // Then the rows the folder record lists as still to be uploaded.
+    DatabaseInterface* db = GetClient().GetDatabaseInterface().get();
+    const MojChar* kind = CollectionKind();
+    if (db && kind && !m_pendingIds.empty()) {
+        MojErr err = db->GetItemsByIds(m_getPendingRowsSlot, kind, m_pendingIds);
+        if (err == MojErrNone) {
+            return MojErrNone;
+        }
+        MojLogError(s_log, "Upsync: reading the pending rows failed to issue: %d", (int)err);
+        return GetPendingRowsResponse(response, err);
+    }
+    FinishGather();
+    return MojErrNone;
+}
+
+MojErr SyncCommand::GetPendingRowsResponse(MojObject& response, MojErr errCode)
+{
+    if (errCode != MojErrNone) {
+        // As for the gather itself: upload nothing, and keep watermark and list.
+        MojLogError(s_log, "Upsync: reading the pending rows failed: %d", (int)errCode);
+        m_localAdds.clear();
+        m_localChanges.clear();
+        m_localDeletes.clear();
+        m_clientIdToId.clear();
+        m_ownRevs.clear();
+        m_upsyncEnabled = false;
+        m_gatherFailed = true;
+        BuildAndSendRequest();
+        return MojErrNone;
+    }
+    MojObject results;
+    if (response.get("results", results)) {
+        for (MojObject::ConstArrayIterator it = results.arrayBegin();
+             it != results.arrayEnd(); ++it) {
+            TakeLocalRow(*it);
+        }
+    }
+    FinishGather();
+    return MojErrNone;
+}
+
+void SyncCommand::FinishGather()
+{
+    for (size_t i = 0; i < m_pendingDeleteServerIds.size(); ++i) {
+        bool listed = false;
+        for (size_t j = 0; !listed && j < m_localDeletes.size(); ++j) {
+            MojString serverId;
+            bool found = false;
+            listed = m_localDeletes[j].get("serverId", serverId, found) == MojErrNone && found &&
+                     m_pendingDeleteServerIds[i] == serverId.data();
+        }
+        if (!listed) {
+            MojObject entry;
+            entry.putString("serverId", m_pendingDeleteServerIds[i].c_str());
+            m_localDeletes.push_back(entry);
+        }
     }
 
     MojLogInfo(s_log, "Upsync %s: %zu adds, %zu changes, %zu deletes to upload (watermark %lld)",
@@ -1337,7 +1374,73 @@ MojErr SyncCommand::GatherLocalChangesResponse(MojObject& response, MojErr errCo
     m_pendingDeletes.swap(m_localDeletes);
     TakeUploadSlice();
     BuildAndSendRequest();
-    return MojErrNone;
+}
+
+void SyncCommand::TakeLocalRow(const MojObject& row)
+{
+    MojObject id;
+    if (!row.get("_id", id)) {
+        return;
+    }
+
+    MojInt64 rev = 0;
+    if (row.get(UpsyncRevProp(), rev) && rev > m_maxGatheredRev) {
+        m_maxGatheredRev = rev;
+    }
+
+    // The container can hold rows of more than one server folder. A row
+    // already tied to another folder is that folder's to upload; a row an
+    // app just created has no folder yet and goes to the default one.
+    MojObject rowFolder;
+    const bool hasFolder = row.get("folderId", rowFolder) && !rowFolder.undefined() &&
+                           !rowFolder.null();
+    if (hasFolder ? (rowFolder != m_folderId) : !m_isDefaultFolder) {
+        return;
+    }
+
+    MojString idText;
+    if (id.stringValue(idText) == MojErrNone && !m_gatheredIds.insert(std::string(idText.data())).second) {
+        return;     // listed as pending and changed again since
+    }
+
+    bool deleted = false;
+    row.get("_del", deleted);
+
+    MojString serverId;
+    bool haveServerId = false;
+    if (row.get("serverId", serverId, haveServerId) != MojErrNone || serverId.empty()) {
+        haveServerId = false;
+    }
+
+    // This is the state that gets uploaded. A row that has another
+    // revision when the sync ends was edited meanwhile.
+    if (rev > 0) {
+        m_ownRevs.insert(rev);
+    }
+
+    MojObject entry;
+    if (deleted) {
+        if (!haveServerId) {
+            return;  // created and deleted here; the server never saw it
+        }
+        entry.putString("serverId", serverId.data());
+        m_localDeletes.push_back(entry);
+    } else if (haveServerId) {
+        entry.putString("serverId", serverId.data());
+        entry.put("dbObj", row);
+        m_localChanges.push_back(entry);
+    } else {
+        // The row's _id doubles as the ClientId: unique, and the same on
+        // a retry of the same Add.
+        MojString clientId;
+        if (id.stringValue(clientId) != MojErrNone || clientId.empty()) {
+            return;
+        }
+        entry.putString("clientId", clientId.data());
+        entry.put("dbObj", row);
+        m_localAdds.push_back(entry);
+        m_clientIdToId[std::string(clientId.data())] = id;
+    }
 }
 
 namespace {
@@ -1379,12 +1482,14 @@ void SyncCommand::SendNextUploadRequest()
     m_addResponses.clear();
     m_addConflicts.clear();
     m_status = 0;
-    // The writes of the reply before this one may still be under way; their
-    // callbacks only log, and a slot must not be connected twice.
+    // The writes of the reply before this one have been answered (see
+    // AfterWrites); this only guards against connecting a slot twice.
     m_putItemsSlot.cancel();
     m_mergeItemsSlot.cancel();
     m_deleteItemsSlot.cancel();
     m_updateFolderSyncKeySlot.cancel();
+    m_writesPending = 0;
+    m_waitingForWrites = false;
     BuildAndSendRequest();
 }
 
@@ -1854,8 +1959,10 @@ void SyncCommand::DropResentAdds()
     const MojChar* kind = CollectionKind();
     if (db && kind && !ids.empty()) {
         m_dropResentAddsSlot.cancel();
+        ++m_writesPending;
         MojErr err = db->DeleteByIds(m_dropResentAddsSlot, kind, ids);
         if (err != MojErrNone) {
+            --m_writesPending;
             MojLogError(s_log, "Removing re-sent rows failed to issue request: %d", (int)err);
         }
     }
@@ -1896,8 +2003,10 @@ void SyncCommand::StampUploadedServerIds()
     DatabaseInterface* db = GetClient().GetDatabaseInterface().get();
     if (db) {
         m_stampServerIdsSlot.cancel();
+        ++m_writesPending;
         MojErr err = db->MergeItems(m_stampServerIdsSlot, merges);
         if (err != MojErrNone) {
+            --m_writesPending;
             MojLogError(s_log, "Stamping ServerIds failed to issue request: %d", (int)err);
         }
     }
@@ -1909,6 +2018,7 @@ MojErr SyncCommand::StampServerIdsResponse(MojObject& response, MojErr errCode)
     if (errCode != MojErrNone) {
         MojLogError(s_log, "Upsync bookkeeping write failed: %d", (int)errCode);
     }
+    WriteDone();
     return MojErrNone;
 }
 
@@ -1928,8 +2038,10 @@ void SyncCommand::FinalizeUpsyncWatermark()
     } else if (db) {
         // No container yet, hence no rows: an explicit watermark still records
         // that local changes may upload from the next sync on.
+        const MojObject none(MojObject::TypeArray);
         err = db->UpdateFolderUpsyncRev(m_updateUpsyncRevSlot, m_folderId,
-                                        m_upsyncEnabled ? m_upsyncWatermark : 0, m_sentSupported);
+                                        m_upsyncEnabled ? m_upsyncWatermark : 0, m_sentSupported,
+                                        none, none);
     }
 
     if (err != MojErrNone) {
@@ -2004,10 +2116,129 @@ MojErr SyncCommand::GetMaxDeletedRevResponse(MojObject& response, MojErr errCode
         maxRev = deletedRev;
     }
 
+    m_newWatermark = maxRev;
+    m_otherChangeRev = 0;
+    m_scanPage = MojDbQuery::Page();
+    ScanForOtherChanges();
+    return MojErrNone;
+}
+
+// The highest revision is past this sync's own writes, which is what it is for,
+// but also past anything an app wrote while the sync ran: a row edited after
+// it was gathered, or a contact created while the folder had no watermark yet.
+// Stored like that, the edit would never be uploaded. So read what changed
+// since the old watermark once more: a row whose revision is neither the one
+// it was uploaded with nor one of our own writes was changed by someone else.
+void SyncCommand::ScanForOtherChanges()
+{
+    DatabaseInterface* db = GetClient().GetDatabaseInterface().get();
+    const MojChar* kind = CollectionKind();
+    const MojChar* scopeProp = NULL;
+    MojObject scopeValue;
+    MojErr err = MojErrNotFound;
+    if (db && kind && UpsyncScope(scopeProp, scopeValue)) {
+        m_scanSlot.cancel();    // may be called from this slot's own handler (next page)
+        err = db->GetLocalChanges(m_scanSlot, kind, scopeProp, scopeValue, UpsyncRevProp(),
+                                  m_upsyncEnabled ? m_upsyncWatermark : 0, m_scanPage);
+    }
+    if (err != MojErrNone) {
+        MojLogError(s_log, "Upsync: reading the changed rows failed to issue: %d; "
+                    "watermark left unchanged", (int)err);
+        FinishSync();
+    }
+}
+
+MojErr SyncCommand::ScanForOtherChangesResponse(MojObject& response, MojErr errCode)
+{
+    if (errCode != MojErrNone) {
+        // As for the highest revision: better no new watermark than a wrong one.
+        MojLogError(s_log, "Upsync: reading the changed rows failed: %d; watermark left unchanged",
+                    (int)errCode);
+        FinishSync();
+        return MojErrNone;
+    }
+
+    MojObject results;
+    if (response.get("results", results)) {
+        for (MojObject::ConstArrayIterator it = results.arrayBegin();
+             it != results.arrayEnd(); ++it) {
+            const MojObject& row = *it;
+
+            MojInt64 rev = 0;
+            if (!row.get(UpsyncRevProp(), rev) || m_ownRevs.count(rev) > 0) {
+                continue;
+            }
+
+            // Same rule as the gather: another folder's row is not ours to judge.
+            MojObject rowFolder;
+            const bool hasFolder = row.get("folderId", rowFolder) && !rowFolder.undefined() &&
+                                   !rowFolder.null();
+            if (hasFolder ? (rowFolder != m_folderId) : !m_isDefaultFolder) {
+                continue;
+            }
+
+            bool deleted = false;
+            row.get("_del", deleted);
+            MojString serverId;
+            bool haveServerId = false;
+            if (row.get("serverId", serverId, haveServerId) != MojErrNone || serverId.empty()) {
+                haveServerId = false;
+            }
+
+            if (deleted) {
+                // Deleted on the server's word (that write reports no revision),
+                // or never known to the server: nothing to upload.
+                if (!haveServerId || m_ownDeletedServerIds.count(std::string(serverId.data())) > 0) {
+                    continue;
+                }
+            }
+            if (!m_upsyncEnabled && (deleted || haveServerId)) {
+                // No watermark until now: what carries a ServerId came from the
+                // server at some point. Only a row made here is news to it.
+                continue;
+            }
+
+            if (m_otherChangeRev == 0 || rev < m_otherChangeRev) {
+                m_otherChangeRev = rev;
+            }
+            MojObject id;
+            if (deleted) {
+                m_otherDeletedServerIds.push(MojObject(serverId));
+            } else if (row.get("_id", id)) {
+                m_otherChangedIds.push(id);
+            }
+        }
+    }
+
+    if (DatabaseAdapter::GetNextPage(response, m_scanPage)) {
+        ScanForOtherChanges();
+        return MojErrNone;
+    }
+
+    // The folder record names those rows, and the next sync uploads them
+    // along with what is above the watermark. Too many to name (a first sync
+    // onto a collection that was filled here): then the watermark stays just
+    // below the first of them instead, and what this sync wrote above that
+    // point goes to the server once more as a Change.
+    MojInt64 watermark = m_newWatermark;
+    const size_t others = m_otherChangedIds.size() + m_otherDeletedServerIds.size();
+    if (others > kMaxPendingRows) {
+        if (m_otherChangeRev - 1 < watermark) {
+            watermark = m_otherChangeRev - 1;
+        }
+        m_otherChangedIds = MojObject(MojObject::TypeArray);
+        m_otherDeletedServerIds = MojObject(MojObject::TypeArray);
+    }
+    if (others > 0) {
+        MojLogInfo(s_log, "Upsync %s: %zu rows changed here while syncing; they are uploaded by "
+                   "the next sync", m_collectionClass.c_str(), others);
+    }
+
     DatabaseInterface* db = GetClient().GetDatabaseInterface().get();
     MojErr err = MojErrNotFound;
     if (db) {
-        err = db->UpdateFolderUpsyncRev(m_updateUpsyncRevSlot, m_folderId, maxRev, m_sentSupported);
+        err = db->UpdateFolderUpsyncRev(m_updateUpsyncRevSlot, m_folderId, watermark, m_sentSupported,
+                                        m_otherChangedIds, m_otherDeletedServerIds);
     }
     if (err != MojErrNone) {
         MojLogError(s_log, "UpdateFolderUpsyncRev failed to issue request: %d", (int)err);
@@ -2205,15 +2436,30 @@ void SyncCommand::SaveItemsToDatabase()
         MojLogInfo(s_log, "Ignored %zu server changes to items that are not stored here",
                    changesWithoutRow);
     }
+    m_putServerIds.clear();
     if (!creates.empty()) {
+        // The reply lists the new rows in this order; PutItemsResponse() adds
+        // them to m_existingIds, so that a <Change> for one of them in a later
+        // reply of this command finds its row.
+        for (size_t i = 0; i < creates.size(); ++i) {
+            MojString serverId;
+            bool found = false;
+            (void)creates[i].get("serverId", serverId, found);
+            m_putServerIds.push_back(found ? std::string(serverId.data()) : std::string());
+        }
+        ++m_writesPending;
         MojErr err = db->PutItems(m_putItemsSlot, creates);
         if (err != MojErrNone) {
+            --m_writesPending;
+            m_putServerIds.clear();
             MojLogError(s_log, "PutItems failed to issue request: %d", (int)err);
         }
     }
     if (!merges.empty()) {
+        ++m_writesPending;
         MojErr err = db->MergeItems(m_mergeItemsSlot, merges);
         if (err != MojErrNone) {
+            --m_writesPending;
             MojLogError(s_log, "MergeItems failed to issue request: %d", (int)err);
         }
     }
@@ -2223,9 +2469,12 @@ void SyncCommand::SaveItemsToDatabase()
         // BuildDbObject()). An unmapped class (e.g. Notes) has no kind, so its
         // deletes are skipped rather than run against the wrong kind.
         if (kind) {
+            m_ownDeletedServerIds.insert(m_serverDeletes.begin(), m_serverDeletes.end());
+            ++m_writesPending;
             MojErr err = db->DeleteItemsByServerIds(m_deleteItemsSlot, m_folderId,
                                                     m_serverDeletes, kind);
             if (err != MojErrNone) {
+                --m_writesPending;
                 MojLogError(s_log, "DeleteItemsByServerIds failed to issue request: %d", (int)err);
             }
         }
@@ -2239,27 +2488,72 @@ void SyncCommand::SaveItemsToDatabase()
     // same reason the item put safely outlives ProcessSyncResponse's Complete()).
     // Only a real, non-initial key is worth storing.
     if (!m_syncKey.empty() && m_syncKey != "0") {
+        ++m_writesPending;
         MojErr err = db->UpdateFolderSyncKey(m_updateFolderSyncKeySlot, m_folderId, m_syncKey);
         if (err != MojErrNone) {
+            --m_writesPending;
             MojLogError(s_log, "UpdateFolderSyncKey failed to issue request: %d", (int)err);
         }
     }
 
     // Upsync bookkeeping, after the item writes above so it is ordered behind
-    // them: tie the rows the server just accepted to their ServerIds, then move
-    // the upload watermark (which also completes the command).
+    // them: tie the rows the server just accepted to their ServerIds. What
+    // follows (the next batch, or the upload watermark, which also completes
+    // the command) waits until the database has answered these writes: their
+    // replies say which rows and revisions are ours.
     StampUploadedServerIds();
+    if (m_completeDeferred) {
+        if (m_writesPending > 0) {
+            m_waitingForWrites = true;
+        } else {
+            AfterWrites();
+        }
+    }
+}
+
+void SyncCommand::WriteDone()
+{
+    if (m_writesPending == 0) {
+        return;
+    }
+    --m_writesPending;
+    if (m_writesPending == 0 && m_waitingForWrites) {
+        m_waitingForWrites = false;
+        AfterWrites();
+    }
+}
+
+void SyncCommand::AfterWrites()
+{
     if (ContinueUpload()) {
         return;
     }
-    if (m_completeDeferred) {
-        if (m_uploadUnacknowledged || m_gatherFailed) {
-            // The watermark stays: moved to the highest revision, it would
-            // step over local changes the server has not taken, or that
-            // could not even be read, and they would never be uploaded.
-            FinishSync();
-        } else {
-            FinalizeUpsyncWatermark();
+    if (m_uploadUnacknowledged || m_gatherFailed) {
+        // The watermark stays: moved to the highest revision, it would
+        // step over local changes the server has not taken, or that
+        // could not even be read, and they would never be uploaded.
+        FinishSync();
+    } else {
+        FinalizeUpsyncWatermark();
+    }
+}
+
+void SyncCommand::NoteOwnRevs(MojObject& response, const std::vector<std::string>* newServerIds)
+{
+    MojObject results;
+    if (!response.get("results", results)) {
+        return;
+    }
+    size_t i = 0;
+    for (MojObject::ConstArrayIterator it = results.arrayBegin(); it != results.arrayEnd(); ++it, ++i) {
+        MojInt64 rev = 0;
+        if (it->get("rev", rev)) {
+            m_ownRevs.insert(rev);
+        }
+        MojObject id;
+        if (newServerIds && i < newServerIds->size() && !(*newServerIds)[i].empty() &&
+            it->get("id", id)) {
+            m_existingIds[(*newServerIds)[i]] = id;
         }
     }
 }
@@ -2270,7 +2564,21 @@ MojErr SyncCommand::PutItemsResponse(MojObject& response, MojErr errCode)
         MojLogError(s_log, "PutItems failed: %d", (int)errCode);
     } else {
         MojLogDebug(s_log, "Items saved to database");
+        NoteOwnRevs(response, &m_putServerIds);
     }
+    m_putServerIds.clear();
+    WriteDone();
+    return MojErrNone;
+}
+
+MojErr SyncCommand::MergeItemsResponse(MojObject& response, MojErr errCode)
+{
+    if (errCode != MojErrNone) {
+        MojLogError(s_log, "MergeItems failed: %d", (int)errCode);
+    } else {
+        NoteOwnRevs(response, NULL);
+    }
+    WriteDone();
     return MojErrNone;
 }
 
@@ -2282,6 +2590,7 @@ MojErr SyncCommand::DeleteItemsResponse(MojObject& response, MojErr errCode)
     } else {
         MojLogDebug(s_log, "Items deleted from database");
     }
+    WriteDone();
     return MojErrNone;
 }
 
@@ -2293,6 +2602,7 @@ MojErr SyncCommand::UpdateFolderSyncKeyResponse(MojObject& response, MojErr errC
     } else {
         MojLogDebug(s_log, "Folder syncKey persisted");
     }
+    WriteDone();
     return MojErrNone;
 }
 

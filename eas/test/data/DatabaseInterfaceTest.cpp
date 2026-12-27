@@ -237,13 +237,20 @@ TEST_F(DatabaseInterfaceTest, FolderRecordIsReadAndUpdatedById)
 	EXPECT_EQ("= \"folder-1\"", Where("_id"));
 
 	// Merges, so the folder's other properties stay.
-	ASSERT_EQ(MojErrNone, db.UpdateFolderUpsyncRev(Slot(), Str("folder-1"), 4711, false));
+	const MojObject none(MojObject::TypeArray);
+	MojObject ids(MojObject::TypeArray);
+	(void) ids.push(Str("row-1"));
+	MojObject deletes(MojObject::TypeArray);
+	(void) deletes.push(Str("srv-2"));
+	ASSERT_EQ(MojErrNone, db.UpdateFolderUpsyncRev(Slot(), Str("folder-1"), 4711, false, none, none));
 	ExpectSent("merge", 2);
-	EXPECT_EQ("[{\"_id\":\"folder-1\",\"lastUpsyncRev\":4711}]", Json(Objects()));
+	EXPECT_EQ("[{\"_id\":\"folder-1\",\"lastUpsyncRev\":4711,\"upsyncPendingDeletes\":[],"
+			  "\"upsyncPendingIds\":[]}]", Json(Objects()));
 
-	ASSERT_EQ(MojErrNone, db.UpdateFolderUpsyncRev(Slot(), Str("folder-1"), 4712, true));
+	ASSERT_EQ(MojErrNone, db.UpdateFolderUpsyncRev(Slot(), Str("folder-1"), 4712, true, ids, deletes));
 	ExpectSent("merge", 3);
-	EXPECT_EQ("[{\"_id\":\"folder-1\",\"lastUpsyncRev\":4712,\"supportedSent\":true}]", Json(Objects()));
+	EXPECT_EQ("[{\"_id\":\"folder-1\",\"lastUpsyncRev\":4712,\"supportedSent\":true,"
+			  "\"upsyncPendingDeletes\":[\"srv-2\"],\"upsyncPendingIds\":[\"row-1\"]}]", Json(Objects()));
 
 	ASSERT_EQ(MojErrNone, db.UpdateFolderSyncKey(Slot(), Str("folder-1"), "K2"));
 	ExpectSent("merge", 4);

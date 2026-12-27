@@ -157,7 +157,9 @@ public:
 								   const MojChar* revProp, bool includeDeleted);
 	virtual MojErr GetFolderById(Signal::SlotRef slot, const MojObject& folderId);
 	virtual MojErr UpdateFolderUpsyncRev(Signal::SlotRef slot, const MojObject& folderId,
-										 MojInt64 upsyncRev, bool supportedSent);
+										 MojInt64 upsyncRev, bool supportedSent,
+										 const MojObject& pendingIds,
+										 const MojObject& pendingDeletes);
 
 private:
 	class Reply;

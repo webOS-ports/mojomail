@@ -173,9 +173,13 @@ public:
 
     // Persist the folder's upload watermark (merge, like UpdateFolderSyncKey).
     // supportedSent additionally records that the collection was primed with a
-    // <Supported> list, so it is not primed again.
+    // <Supported> list, so it is not primed again. pendingIds / pendingDeletes
+    // (arrays: row _ids, ServerIds) replace the folder's list of changes that
+    // are at or below the watermark and still have to be uploaded.
     virtual MojErr UpdateFolderUpsyncRev(Signal::SlotRef slot, const MojObject& folderId,
-                                         MojInt64 upsyncRev, bool supportedSent);
+                                         MojInt64 upsyncRev, bool supportedSent,
+                                         const MojObject& pendingIds,
+                                         const MojObject& pendingDeletes);
 
 protected:
     MojDbServiceClient& m_dbClient;

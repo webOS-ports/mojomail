@@ -339,7 +339,9 @@ MojErr DatabaseInterface::GetFolderById(Signal::SlotRef slot, const MojObject& f
 }
 
 MojErr DatabaseInterface::UpdateFolderUpsyncRev(Signal::SlotRef slot, const MojObject& folderId,
-                                                MojInt64 upsyncRev, bool supportedSent)
+                                                MojInt64 upsyncRev, bool supportedSent,
+                                                const MojObject& pendingIds,
+                                                const MojObject& pendingDeletes)
 {
     MojObject obj;
     MojErr err = obj.put("_id", folderId);
@@ -350,6 +352,11 @@ MojErr DatabaseInterface::UpdateFolderUpsyncRev(Signal::SlotRef slot, const MojO
         err = obj.put("supportedSent", true);
         MojErrCheck(err);
     }
+    // Always written, also when empty: a merge replaces an array as a whole.
+    err = obj.put("upsyncPendingIds", pendingIds);
+    MojErrCheck(err);
+    err = obj.put("upsyncPendingDeletes", pendingDeletes);
+    MojErrCheck(err);
 
     // merge (not put) so the folder's other properties survive.
     return m_dbClient.merge(slot, &obj, &obj + 1);

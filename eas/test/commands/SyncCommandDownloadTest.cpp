@@ -630,13 +630,14 @@ TEST(SyncDownloadCalendarTest, EventIsStoredUnderTheAccountsCalendar)
 	EXPECT_EQ("Room B", f.db->String(id, "location"));
 
 	// The next command takes the calendar from the client, and the folder
-	// has its watermark: a row the Calendar app adds now is uploaded.
-	EXPECT_EQ(1u, f.db->CallCount("GetCalendar"));
+	// has its watermark: a row the Calendar app adds now is uploaded. (Two
+	// lookups so far: before the request, for the upload, and to store.)
+	EXPECT_EQ(2u, f.db->CallCount("GetCalendar"));
 	EXPECT_EQ(f.db->MaxOf(kEventKind, "upsyncRev"), f.Watermark());
 	f.containerId = calendarId;
 	const MojObject created = f.AddLocal("made in the app");
 	TestSyncCommandPtr next = f.Sync("K2");
-	EXPECT_EQ(1u, f.db->CallCount("GetCalendar"));
+	EXPECT_EQ(2u, f.db->CallCount("GetCalendar"));
 	ASSERT_EQ(1u, next->Request(0).adds.size());
 	EXPECT_EQ(IdOf(created), next->Request(0).adds[0]);
 
@@ -657,12 +658,15 @@ TEST(SyncDownloadCalendarTest, EventsAreStoredWhenTheCalendarCannotBeResolved)
 		for (int refuse = 0; refuse < 2; ++refuse) {
 			SyncFixture f("Calendar");
 			f.AddFolder(-1);
-			if (refuse) {
-				f.db->RefuseNext(failing[i], MojErrInternal);
-			} else {
-				f.db->FailNext(failing[i], MojErrInternal);
-			}
-			f.Sync("K1", Once(SyncReply().Key("K2").Add("s-1", Field(EasTagCode::Calendar_Subject, "x"))));
+			// When the reply is there: the lookup that is made to store it.
+			f.Sync("K1", [&](const SyncRequest&, size_t) {
+				if (refuse) {
+					f.db->RefuseNext(failing[i], MojErrInternal);
+				} else {
+					f.db->FailNext(failing[i], MojErrInternal);
+				}
+				return SyncReply().Key("K2").Add("s-1", Field(EasTagCode::Calendar_Subject, "x"));
+			});
 			EXPECT_EQ(1u, f.LiveRows().size()) << failing[i] << refuse;
 			EXPECT_FALSE(RowByServerId(f, "s-1").contains("calendarId"));
 			EXPECT_EQ(1, f.client->CompleteCount());
@@ -737,12 +741,15 @@ TEST(SyncDownloadTasksTest, TasksAreStoredWhenTheListCannotBeResolved)
 		for (int refuse = 0; refuse < 2; ++refuse) {
 			SyncFixture f("Tasks");
 			f.AddFolder(-1);
-			if (refuse) {
-				f.db->RefuseNext(failing[i], MojErrInternal);
-			} else {
-				f.db->FailNext(failing[i], MojErrInternal);
-			}
-			f.Sync("K1", Once(SyncReply().Key("K2").Add("s-1", Field(EasTagCode::Tasks_Subject, "x"))));
+			// When the reply is there: the lookup that is made to store it.
+			f.Sync("K1", [&](const SyncRequest&, size_t) {
+				if (refuse) {
+					f.db->RefuseNext(failing[i], MojErrInternal);
+				} else {
+					f.db->FailNext(failing[i], MojErrInternal);
+				}
+				return SyncReply().Key("K2").Add("s-1", Field(EasTagCode::Tasks_Subject, "x"));
+			});
 			EXPECT_EQ(1u, f.LiveRows().size()) << failing[i] << refuse;
 			EXPECT_FALSE(RowByServerId(f, "s-1").contains("taskListId"));
 			EXPECT_EQ(1, f.client->CompleteCount());

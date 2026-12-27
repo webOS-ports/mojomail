@@ -977,11 +977,6 @@ clang-tidy: eas/src/data/EasTaskAdapter.cpp: warning: narrowing conversion from 
 # a boost::shared_ptr<DatabaseInterface> passed by value and copied once; micro-opt
 clang-tidy: eas/src/EasBusDispatcher.cpp: warning: parameter 'dbInterface' is passed by value and only copied once; consider moving it to avoid unnecessary copies [performance-unnecessary-value-param]
 
-# a printf-style logging/format helper with a C varargs list (flawfinder flags the
-# vfprintf); matches the service's existing logging style
-clang-tidy: eas/src/EasBusDispatcher.cpp: warning: do not define a C-style variadic function; consider using a function parameter pack or currying instead [cert-dcl50-cpp]
-flawfinder: eas/src/EasBusDispatcher.cpp:  [4] (format) vfprintf:
-
 # false positive: ParseAttendees(easData, attendees) is called with the input
 # 'attendees' then the output 'parsedAttendees'; the heuristic trips on the names,
 # the order (input, output) is correct
@@ -1032,9 +1027,6 @@ cppcheck: eas/src/wbxml/WbxmlParser.cpp: style: Condition '!ParseElement()' is a
 # or our own data, not attacker-controlled. Levels 1-2, same idiom the tree uses
 flawfinder: eas/src/EasBusDispatcher.cpp:  [2] (misc) fopen:
 flawfinder: eas/src/EasBusDispatcher.cpp:  [2] (misc) open:
-flawfinder: eas/src/EasMain.cpp:  [1] (buffer) read:
-flawfinder: eas/src/EasMain.cpp:  [2] (misc) open:
-flawfinder: eas/src/EasServiceApp.cpp:  [2] (misc) fopen:
 flawfinder: eas/src/EasServiceApp.cpp:  [2] (misc) open:
 flawfinder: eas/src/commands/SendMailCommand.cpp:  [2] (misc) fopen:
 flawfinder: eas/src/commands/SyncCommand.cpp:  [2] (misc) fopen:

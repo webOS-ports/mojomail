@@ -26,6 +26,7 @@
 #include <vector>
 #include <string>
 #include <map>
+#include <set>
 
 /**
  * SyncCommand - Synchronize collection items (emails, contacts, calendar, tasks)
@@ -124,6 +125,13 @@ private:
     MojErr GetScopeResponse(MojObject& response, MojErr errCode);
     void StartLocalChangesQuery();
     MojErr GatherLocalChangesResponse(MojObject& response, MojErr errCode);
+    // One gathered row: file it as an Add, a Change or a Delete to upload.
+    void TakeLocalRow(const MojObject& row);
+    // Rows the sync before this one found changed while it ran (see
+    // ScanForOtherChanges): they are at or below the watermark, so the folder
+    // record lists them and they are read by id.
+    MojErr GetPendingRowsResponse(MojObject& response, MojErr errCode);
+    void FinishGather();
     // Property/value that scopes this class's rows for the gather: calendarId,
     // taskListId or accountId. False while the container is still unknown.
     bool UpsyncScope(const MojChar*& propOut, MojObject& valueOut) const;
@@ -153,6 +161,10 @@ private:
     void FinalizeUpsyncWatermark();
     MojErr GetMaxUpsyncRevResponse(MojObject& response, MojErr errCode);
     MojErr GetMaxDeletedRevResponse(MojObject& response, MojErr errCode);
+    // Last step before the watermark is stored: read the rows changed since
+    // the old one again and look for a change that is not this command's own.
+    void ScanForOtherChanges();
+    MojErr ScanForOtherChangesResponse(MojObject& response, MojErr errCode);
     void DropResentAdds();
     void TakeUploadSlice();
     void SendNextUploadRequest();
@@ -171,6 +183,13 @@ private:
     // (see EasClient::SyncComplete's comment on why this lives here, not there).
     void SaveItemsToDatabase();
     MojErr PutItemsResponse(MojObject& response, MojErr errCode);
+    MojErr MergeItemsResponse(MojObject& response, MojErr errCode);
+    // The revisions a put or merge reply reports are this command's own writes.
+    void NoteOwnRevs(MojObject& response, const std::vector<std::string>* newServerIds);
+    // One of the writes SaveItemsToDatabase() issued has been answered.
+    void WriteDone();
+    // All of them have: send the next batch, or finish the sync.
+    void AfterWrites();
     MojErr DeleteItemsResponse(MojObject& response, MojErr errCode);
 
     // Tasks require a taskListId pointing at a com.palm.tasklist record. Before
@@ -255,6 +274,23 @@ private:
     bool                m_finished;                // FinishSync() ran
     bool                m_uploadUnacknowledged;    // empty reply to a request with local changes
     bool                m_gatherFailed;            // local changes could not be read
+    bool                m_scopeOnly;               // no watermark yet: look the container up, gather nothing
+    int                 m_writesPending;           // item writes not answered yet
+    bool                m_waitingForWrites;        // AfterWrites() runs when they are
+    // Revisions this command accounts for: what a row had when it was gathered
+    // for upload, and what our own puts and merges gave it. A row changed since
+    // the watermark with any other revision was changed by someone else.
+    std::set<MojInt64>      m_ownRevs;
+    std::set<std::string>   m_ownDeletedServerIds; // rows deleted on the server's word
+    std::vector<std::string> m_putServerIds;       // ServerIds of the rows being created, in order
+    MojInt64            m_newWatermark;            // highest revision, see ScanForOtherChanges()
+    MojInt64            m_otherChangeRev;          // lowest revision that is not ours, or 0
+    MojObject           m_otherChangedIds;         // rows changed by someone else while syncing
+    MojObject           m_otherDeletedServerIds;   // ... and rows deleted
+    std::vector<MojObject>      m_pendingIds;      // the same two lists, as the folder record
+    std::vector<std::string>    m_pendingDeleteServerIds;  // had them at the start
+    std::set<std::string>       m_gatheredIds;     // _ids filed for upload
+    MojDbQuery::Page    m_scanPage;
     std::string         m_pendingFailureText;      // see FailAfterWriteResponse()
     // <ClientId> -> local _id, so a server <Responses><Add> can stamp ServerId back.
     std::map<std::string, MojObject>    m_clientIdToId;
@@ -296,6 +332,8 @@ private:
     MojDbClient::Signal::Slot<SyncCommand>  m_dropResentAddsSlot;
     MojDbClient::Signal::Slot<SyncCommand>  m_getMaxUpsyncRevSlot;
     MojDbClient::Signal::Slot<SyncCommand>  m_updateUpsyncRevSlot;
+    MojDbClient::Signal::Slot<SyncCommand>  m_scanSlot;
+    MojDbClient::Signal::Slot<SyncCommand>  m_getPendingRowsSlot;
 };
 
 #endif /* SYNCCOMMAND_H_ */

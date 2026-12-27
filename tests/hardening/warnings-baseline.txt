@@ -132,7 +132,6 @@ eas/inc/commands/EasCommand.h: unused parameter 'encoder' [-Wunused-parameter]
 eas/inc/commands/EasCommand.h: unused parameter 'parser' [-Wunused-parameter]
 eas/src/EasBusDispatcher.cpp: unused parameter 'payload' [-Wunused-parameter]
 eas/src/commands/FolderSyncCommand.cpp: unused parameter 'parser' [-Wunused-parameter]
-eas/src/commands/SyncCommand.cpp: unused parameter 'response' [-Wunused-parameter]
 eas/src/wbxml/WbxmlEncoder.cpp: unused parameter 'tag' [-Wunused-parameter]
 
 # MojErr / status kept from calls whose failure is logged or ignored on purpose

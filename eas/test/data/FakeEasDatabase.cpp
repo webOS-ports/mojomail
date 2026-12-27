@@ -881,7 +881,9 @@ MojErr FakeEasDatabase::GetFolderById(Signal::SlotRef slot, const MojObject& fol
 }
 
 MojErr FakeEasDatabase::UpdateFolderUpsyncRev(Signal::SlotRef slot, const MojObject& folderId,
-											  MojInt64 upsyncRev, bool supportedSent)
+											  MojInt64 upsyncRev, bool supportedSent,
+											  const MojObject& pendingIds,
+											  const MojObject& pendingDeletes)
 {
 	MojObject obj;
 	(void) obj.put("_id", folderId);
@@ -889,6 +891,8 @@ MojErr FakeEasDatabase::UpdateFolderUpsyncRev(Signal::SlotRef slot, const MojObj
 	if (supportedSent) {
 		(void) obj.putBool("supportedSent", true);
 	}
+	(void) obj.put("upsyncPendingIds", pendingIds);
+	(void) obj.put("upsyncPendingDeletes", pendingDeletes);
 	const std::vector<MojObject> items(1, obj);
 	return Queue("UpdateFolderUpsyncRev", obj, slot, [this, items](MojObject& response) {
 		return WriteReply(items, true, response);
