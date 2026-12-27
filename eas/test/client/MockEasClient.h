@@ -20,6 +20,8 @@
 #define MOCKEASCLIENT_H_
 
 #include "EasClient.h"
+#include <boost/shared_ptr.hpp>
+#include <string>
 
 // A test EasClient with no bus, dispatcher or database — constructed exactly as
 // MockImapClient constructs ImapClient (NULL service, NULL dispatcher, fake
@@ -35,7 +37,16 @@ class MockEasClient : public EasClient
 {
 public:
 	MockEasClient();
+	// With an account id, a database (FakeEasDatabase in the tests) and the
+	// protocol version the server would have negotiated ("16.1", "14.1").
+	MockEasClient(const MojObject& accountId,
+				  const boost::shared_ptr<DatabaseInterface>& database,
+				  const std::string& protocolVersion);
 	virtual ~MockEasClient();
+
+	// Make a folder known to the client, as FolderSync or the folder load at
+	// start does; SyncComplete() and SyncKeyInvalid() keep its sync key.
+	void AddFolder(const EasFolder& folder) { m_folders.push_back(folder); }
 
 	// Command::Listener (via EasClient). Count the call, then release the command
 	// from the active list through the manager directly.

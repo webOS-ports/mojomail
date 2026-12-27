@@ -122,7 +122,11 @@ protected:
     // SendMailCommand to POST a raw RFC822 MIME message (protocol < 14.0) instead
     // of a WBXML document. The WBXML SendRequest above delegates here with the
     // standard application/vnd.ms-sync.wbxml type.
-    void SendRequest(const std::vector<unsigned char>& body, const std::string& contentType);
+    // Virtual because it is the one place a POST leaves for the network: the
+    // unit tests override it to capture the request and answer it themselves
+    // through HandleHttpResponse() / HandleHttpError(). (OPTIONS goes out
+    // through SendOptionsRequest() and OptionsCommand's own handle.)
+    virtual void SendRequest(const std::vector<unsigned char>& body, const std::string& contentType);
     void SendOptionsRequest();
 
     // Hand a fully-configured curl handle to the worker pool. `curl` runs

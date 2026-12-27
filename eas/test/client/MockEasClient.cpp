@@ -29,6 +29,15 @@ MockEasClient::MockEasClient()
 {
 }
 
+MockEasClient::MockEasClient(const MojObject& accountId,
+							 const boost::shared_ptr<DatabaseInterface>& database,
+							 const std::string& protocolVersion)
+: EasClient(NULL, NULL, accountId, database)
+, m_completeCount(0)
+{
+	SetProtocolVersion(protocolVersion);
+}
+
 MockEasClient::~MockEasClient()
 {
 }

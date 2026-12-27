@@ -49,6 +49,10 @@ target_link_libraries(mojomail-eas-tests
     ${OPENSSL_LDFLAGS}
     ${Boost_LIBRARIES})
 
+# FakeEasDatabaseTest compares the fake's revSets with the kind files.
+target_compile_definitions(mojomail-eas-tests PRIVATE
+    EAS_KINDS_DIR="${PROJECT_SOURCE_DIR}/files/db8/kinds")
+
 # Mocks implement whole interfaces and ignore most arguments by design.
 target_compile_options(mojomail-eas-tests PRIVATE -Wno-unused-parameter)
 

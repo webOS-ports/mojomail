@@ -32,6 +32,8 @@ AS = "common/src/activity/ActivitySet.cpp"
 CM = "common/src/client/CommandManager.cpp"
 CMH = "common/include/public/email-common/client/CommandManager.h"
 AEW = "common/src/email/AsyncEmailWriter.cpp"
+SC = "eas/src/commands/SyncCommand.cpp"
+DBI = "eas/src/data/DatabaseInterface.cpp"
 
 # name, file, text, replacement, what should catch it
 MUTANTS = [
@@ -179,6 +181,93 @@ MUTANTS = [
     ("eas-task-markup-note-uploaded", "eas/src/data/EasTaskAdapter.cpp",
      "        !IsMarkup(note)) {", "        true) {",
      "EasPimEncoderTest.TaskFallsBackToSummaryAndSkipsMarkup"),
+    # The Sync upload flow, driven against a fake database and server. What
+    # each rule is for is in the commit that added the upload: all of them
+    # were found against Exchange Online.
+    ("eas-upload-serverid-not-stamped", SC,
+     "    StampUploadedServerIds();\n    if (ContinueUpload()) {", "    if (ContinueUpload()) {",
+     "SyncUploadTest.AddReplyStampsServerId"),
+    ("eas-new-item-change-not-mapped", SC,
+     "            m_existingIds[it->second] = idIt->second;", "",
+     "SyncUploadTest.ChangeForTheNewItemInTheSameReplyMergesIntoItsRow"),
+    ("eas-watermark-ignores-deleted-rows", SC,
+     "    if (deletedRev > maxRev) {", "    if (false) {",
+     "SyncUploadTest.WatermarkIsTheHighestRevisionDeletedRowsIncluded"),
+    ("eas-upload-batch-unlimited", SC,
+     "    size_t room = m_uploadBatch;", "    size_t room = static_cast<size_t>(-1);",
+     "SyncUploadTest.ChangesGoOutFiftyToARequest"),
+    ("eas-next-batch-slots-not-cancelled", SC,
+     "    m_updateFolderSyncKeySlot.cancel();\n    BuildAndSendRequest();", "    BuildAndSendRequest();",
+     "SyncUploadTest.ServerAnswersBeforeTheDatabaseDoes"),
+    ("eas-refused-request-not-retried", SC,
+     '            if (!RetryRefusedUpload()) {\n                Failure(MailError::INTERNAL_ERROR, "Sync protocol error");',
+     '            if (true) {\n                Failure(MailError::INTERNAL_ERROR, "Sync protocol error");',
+     "SyncUploadTest.RefusedRequestIsSentAgainInHalves"),
+    ("eas-refused-collection-not-retried", SC,
+     '            if (!RetryRefusedUpload()) {\n                Failure(MailError::INTERNAL_ERROR, "Invalid sync request");',
+     '            if (true) {\n                Failure(MailError::INTERNAL_ERROR, "Invalid sync request");',
+     "SyncUploadTest.RefusedCollectionIsSentAgainInHalves"),
+    ("eas-upload-batch-stays-small", SC,
+     "    m_uploadBatch = (m_uploadBatch * 2 < kUploadBatch) ? m_uploadBatch * 2 : kUploadBatch;", "",
+     "SyncUploadTest.BatchGrowsBackAfterARefusal"),
+    ("eas-resent-add-not-dropped", SC,
+     "        if (isAdd && m_respStatus == 7 && !m_respClientId.empty()) {", "        if (false) {",
+     "SyncUploadTest.AddTheServerAlreadyHasIsReplacedByItsCopy"),
+    ("eas-change-without-row-stored", SC,
+     "        if (i >= m_serverAdds.size() && m_existingIdsComplete) {", "        if (false) {",
+     "SyncDownloadTest.ServerChangeWithoutARowIsIgnored"),
+    ("eas-conflict-option-dropped", SC,
+     "        encoder.TextInt(EasTagCode::AirSync_Conflict, 0);", "",
+     "SyncUploadTest.ConflictOptionOnlyWithLocalChanges"),
+    ("eas-conflict-option-always-sent", SC,
+     "    if (!m_localAdds.empty() || !m_localChanges.empty() || !m_localDeletes.empty()) {\n"
+     "        encoder.TextInt(EasTagCode::AirSync_Conflict, 0);",
+     "    if (true) {\n        encoder.TextInt(EasTagCode::AirSync_Conflict, 0);",
+     "SyncUploadTest.ConflictOptionOnlyWithLocalChanges"),
+    ("eas-unacknowledged-upload-marked", SC,
+     "            m_uploadUnacknowledged = true;", "",
+     "SyncUploadTest.EmptyReplyToChangesMarksNothingUploaded"),
+    ("eas-invalid-sync-key-kept", SC,
+     '            if (!ResetInvalidSyncKey("Invalid sync key")) {', "            if (true) {",
+     "SyncUploadTest.InvalidSyncKeyIsForgottenAndTheCommandFails"),
+    ("eas-unsynced-delete-uploaded", SC,
+     "                if (!haveServerId) {\n                    continue;  // created and deleted here",
+     "                if (false) {\n                    continue;  // created and deleted here",
+     "SyncUploadTest.RowsChangedSinceTheWatermarkAreSent"),
+    ("eas-other-folders-rows-uploaded", SC,
+     "            if (hasFolder ? (rowFolder != m_folderId) : !m_isDefaultFolder) {", "            if (false) {",
+     "SyncUploadTest.UserCreatedFolderUploadsOnlyItsOwnRows"),
+    ("eas-recipient-cache-uploads", SC,
+     "                m_upsyncEligible = m_isDefaultFolder || type == 13 || type == 14 || type == 15;",
+     "                m_upsyncEligible = true;",
+     "SyncUploadGatherTest.RecipientCacheFolderNeverUploads"),
+    ("eas-priming-carries-changes", SC,
+     "    if (m_syncKey.empty() || m_syncKey == \"0\") {\n        // Priming request: the server takes no client commands with SyncKey 0.",
+     "    if (false) {\n        // Priming request: the server takes no client commands with SyncKey 0.",
+     "SyncUploadTest.PrimingRequestCarriesNoChangesTheNextOneDoes"),
+    ("eas-contacts-primed-no-supported", SC,
+     "        EasContactAdapter::EncodeSupported(encoder);\n", "",
+     "SyncUploadContactsTest.CollectionIsPrimedAgainWithSupportedOnce"),
+    # A slot used again from its own handler has to be cancelled first, or
+    # db8 links it into two signals (the crash fixed in imlibpurpleservice).
+    ("eas-gather-page-slot-not-cancelled", SC,
+     "    // May be called from this slot's own handler (next page).\n    m_getLocalChangesSlot.cancel();",
+     "    // May be called from this slot's own handler (next page).",
+     "SyncUploadTest.GatherReadsEveryPage"),
+    ("eas-lookup-page-slot-not-cancelled", SC,
+     "            m_getExistingIdsSlot.cancel();", "",
+     "SyncDownloadTest.ExistingRowsAreLookedUpPageByPage"),
+    ("eas-email-attachments-dropped", SC,
+     "            AppendAttachmentParts(dbObj);", "",
+     "SyncDownloadEmailTest.MessageIsStoredWithItsHeadersAndAttachments"),
+    # The queries behind it, as the real DatabaseInterface sends them
+    ("eas-local-changes-miss-deleted-rows", DBI,
+     "    err = query.includeDeleted();\n    MojErrCheck(err);\n\n    query.limit(500);   // db8's max page size; the caller pages the rest",
+     "    query.limit(500);   // db8's max page size; the caller pages the rest",
+     "DatabaseInterfaceTest.LocalChangesAreReadFromTheWatermarkDeletedRowsIncluded"),
+    ("eas-highest-revision-read-forwards", DBI,
+     "    query.desc(true);", "",
+     "DatabaseInterfaceTest.HighestRevisionIsOneRowReadBackwards"),
 ]
 
 TREE = os.path.join(opts.work, "src")

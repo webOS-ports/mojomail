@@ -28,11 +28,39 @@ directory:
 | `mojomail-imap-tests` | the IMAP response parsers, the request manager, UID maps, folder list diffs, special-folder picking, the sync engine, local-change sync, the login errors, the IDLE refresh limit |
 | `mojomail-pop-tests` | the old-emails cache |
 | `mojomail-smtp-tests` | CRLF termination, account validation |
-| `mojomail-eas-tests` | the command slot-leak fix: a failed EAS command releases its CommandManager slot, and Complete() is idempotent |
+| `mojomail-eas-tests` | the command slot-leak fix (a failed EAS command releases its CommandManager slot, and Complete() is idempotent); what the calendar, contact and task adapters upload; the Sync command against a fake database and server, both ways; the queries DatabaseInterface sends to db8 |
 
 The services' tests are linked from the service's own objects (the
 `mojomail-<service>-core` object library, everything but `main()`), with the
 mocks in `common/test-shared/`.
+
+The Sync tests of mojomail-eas (`eas/test/commands/SyncCommand*Test.cpp`) run
+the real `SyncCommand` between two stand-ins:
+
+- the server: `EasNetworkCommand::SendRequest(body, contentType)`, the one
+  place a POST leaves for curl, is virtual, and `TestSyncCommand` keeps the
+  request instead. The test reads its WBXML and answers through
+  `HandleHttpResponse()` with a reply written by `SyncReply`
+  (`SyncTestSupport.h`);
+- db8: `FakeEasDatabase` (`eas/test/data/`), an in-memory `DatabaseInterface`.
+  A call is queued and answered later from `Pump()`, with the slot still
+  connected while its handler runs, as under `MojServiceRequest`; a slot
+  connected twice fails the test. It models `_rev`, deleted rows, the kinds'
+  revSets, paging and the order of an index that includes deleted rows.
+  `FakeEasDatabaseTest` pins that, and compares the revSets with the kind
+  files in `eas/files/db8/kinds/`.
+
+`SyncFixture::Sync(key, server, slowDatabase)` runs one command to its end;
+with `slowDatabase` every reply of the server arrives before the database has
+answered what the reply before it queued. `DatabaseInterfaceTest` runs the
+real `DatabaseInterface` on a `MojDbServiceClient` whose service records the
+payloads (`RecordingDbService`), so the queries the fake answers are checked
+as db8 would get them.
+
+Not driven by any test: `EasBusDispatcher`, `EasClient`'s state machine and
+the other commands (FolderSync, Ping, Provision, SendMail, ...), the curl
+transfer itself, and the message body `SyncCommand` writes to a file under
+`/var/lib/mojomail-eas`.
 
 Tests that pin a fixed bug:
 
