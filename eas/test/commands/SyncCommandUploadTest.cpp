@@ -984,6 +984,102 @@ TEST_P(SyncUploadTest, ServerErrorFailsAndMarksNothingUploaded)
 	ExpectCompletedOnce(f);
 }
 
+namespace {
+
+enum GatherFault {
+	GatherReplyFails, GatherRefused, SecondPageReplyFails, SecondPageRefused,
+	ContainerReplyFails, ContainerRefused
+};
+
+// The local changes cannot be read. The sync goes on without them, and must
+// leave them to be read: the watermark stays where it is.
+void FailedGatherLeavesTheChanges(const char* cls, GatherFault fault)
+{
+	SyncFixture f(cls);
+	SetUpUploading(f);
+	const MojInt64 watermark = f.Watermark();
+	std::vector<MojObject> ids;
+	for (int i = 0; i < 3; ++i) {
+		ids.push_back(f.AddLocal(Numbered("row", i)));
+	}
+	f.db->SetPageLimit(2);
+	const char* const lookup = f.cls == "Calendar" ? "GetCalendar"
+							 : f.cls == "Tasks" ? "GetTaskList" : NULL;
+	if (!lookup && (fault == ContainerReplyFails || fault == ContainerRefused)) {
+		return;		// contacts are filed under the account: nothing to look up
+	}
+
+	TestSyncCommandPtr command = f.NewCommand("K1");
+	switch (fault) {
+		case GatherReplyFails:		f.db->FailNext("GetLocalChanges", MojErrInternal); break;
+		case GatherRefused:			f.db->RefuseNext("GetLocalChanges", MojErrInternal); break;
+		case ContainerReplyFails:	f.db->FailNext(lookup, MojErrInternal); break;
+		case ContainerRefused:		f.db->RefuseNext(lookup, MojErrInternal); break;
+		default:					break;
+	}
+	f.client->GetCommandManager().RunCommand(CommandManager::CommandPtr(command.get()));
+	if (fault == SecondPageRefused) {
+		// The first page is asked for; the second will be from its handler.
+		while (f.db->CallCount("GetLocalChanges") < 1 && f.db->Pump()) {
+		}
+		f.db->RefuseNext("GetLocalChanges", MojErrInternal);
+	} else if (fault == SecondPageReplyFails) {
+		while (f.db->CallCount("GetLocalChanges") < 2 && f.db->Pump()) {
+		}
+		f.db->FailNext("GetLocalChanges", MojErrInternal);
+	}
+
+	// The server has something for us in the same sync.
+	const SyncReply::Fields fields = Field(f.TitleTag(), "from the server");
+	f.Drive(command, [&](const SyncRequest& request, size_t n) {
+		return AcceptAll(request, n).Add("s-down", fields);
+	});
+
+	ASSERT_EQ(1u, command->Requests().size());
+	// Nothing, rather than the half that was read.
+	EXPECT_FALSE(command->Request(0).hasCommands);
+	EXPECT_FALSE(command->Failed());
+	ExpectCompletedOnce(f);
+	EXPECT_EQ(4u, f.LiveRows().size());
+	EXPECT_EQ(watermark, f.Watermark());
+	EXPECT_EQ(0u, f.db->CallCount("UpdateFolderUpsyncRev"));
+
+	// The next sync uploads them. (It also sends back the item this one
+	// downloaded, as a Change: the price of a watermark that did not move.)
+	f.db->SetPageLimit(500);
+	TestSyncCommandPtr next = f.Sync("K2");
+	ASSERT_EQ(1u, next->Requests().size());
+	ASSERT_EQ(3u, next->Request(0).adds.size());
+	for (size_t i = 0; i < ids.size(); ++i) {
+		EXPECT_EQ(IdOf(ids[i]), next->Request(0).adds[i]);
+		EXPECT_EQ("srv-" + IdOf(ids[i]), f.db->String(ids[i], "serverId"));
+	}
+	ASSERT_EQ(1u, next->Request(0).changes.size());
+	EXPECT_EQ("s-down", next->Request(0).changes[0]);
+	EXPECT_EQ(f.db->MaxOf(f.Kind(), f.RevProp()), f.Watermark());
+	ExpectCompletedOnce(f, 2);
+}
+
+}  // namespace
+
+TEST_P(SyncUploadTest, FailedGatherLeavesTheChangesForTheNextSync)
+{
+	FailedGatherLeavesTheChanges(GetParam(), GatherReplyFails);
+	FailedGatherLeavesTheChanges(GetParam(), GatherRefused);
+}
+
+TEST_P(SyncUploadTest, GatherFailingHalfWayUploadsNothing)
+{
+	FailedGatherLeavesTheChanges(GetParam(), SecondPageReplyFails);
+	FailedGatherLeavesTheChanges(GetParam(), SecondPageRefused);
+}
+
+TEST_P(SyncUploadTest, FailedContainerLookupLeavesTheChangesForTheNextSync)
+{
+	FailedGatherLeavesTheChanges(GetParam(), ContainerReplyFails);
+	FailedGatherLeavesTheChanges(GetParam(), ContainerRefused);
+}
+
 TEST_P(SyncUploadTest, UnreadableFolderRecordSyncsWithoutUpload)
 {
 	{

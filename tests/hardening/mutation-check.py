@@ -248,6 +248,15 @@ MUTANTS = [
     ("eas-contacts-primed-no-supported", SC,
      "        EasContactAdapter::EncodeSupported(encoder);\n", "",
      "SyncUploadContactsTest.CollectionIsPrimedAgainWithSupportedOnce"),
+    # A gather that failed must not move the watermark over what it missed
+    ("eas-failed-gather-moves-watermark", SC,
+     "        if (m_uploadUnacknowledged || m_gatherFailed) {", "        if (m_uploadUnacknowledged) {",
+     "SyncUploadTest.FailedGatherLeavesTheChangesForTheNextSync"),
+    ("eas-half-gather-uploaded", SC,
+     "        m_localAdds.clear();\n        m_localChanges.clear();\n        m_localDeletes.clear();\n"
+     "        m_clientIdToId.clear();\n        m_gatherFailed = true;\n        BuildAndSendRequest();",
+     "        m_gatherFailed = true;\n        BuildAndSendRequest();",
+     "SyncUploadTest.GatherFailingHalfWayUploadsNothing"),
     # A slot used again from its own handler has to be cancelled first, or
     # db8 links it into two signals (the crash fixed in imlibpurpleservice).
     ("eas-gather-page-slot-not-cancelled", SC,

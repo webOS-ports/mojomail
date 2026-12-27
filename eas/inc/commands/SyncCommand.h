@@ -254,6 +254,7 @@ private:
     bool                m_completeDeferred;        // FinishSync() waits for the watermark
     bool                m_finished;                // FinishSync() ran
     bool                m_uploadUnacknowledged;    // empty reply to a request with local changes
+    bool                m_gatherFailed;            // local changes could not be read
     std::string         m_pendingFailureText;      // see FailAfterWriteResponse()
     // <ClientId> -> local _id, so a server <Responses><Add> can stamp ServerId back.
     std::map<std::string, MojObject>    m_clientIdToId;

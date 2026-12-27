@@ -958,6 +958,7 @@ SyncCommand::SyncCommand(EasClient& client, const MojObject& folderId)
     , m_completeDeferred(false)
     , m_finished(false)
     , m_uploadUnacknowledged(false)
+    , m_gatherFailed(false)
     , m_taskListResolved(false)
     , m_calendarResolved(false)
     , m_existingIdsResolved(false)
@@ -1184,6 +1185,7 @@ void SyncCommand::ResolveScopeAndGather()
 
     if (err != MojErrNone) {
         MojLogError(s_log, "Upsync: container lookup failed to issue: %d", (int)err);
+        m_gatherFailed = true;
         BuildAndSendRequest();
         return;
     }
@@ -1209,6 +1211,11 @@ MojErr SyncCommand::GetScopeResponse(MojObject& response, MojErr errCode)
     } else {
         // No calendar / task list record yet, so no app can have filed a row
         // under one. SaveItemsToDatabase() creates it when the first item lands.
+        // A lookup that failed says nothing about rows: see m_gatherFailed.
+        if (errCode != MojErrNone) {
+            MojLogError(s_log, "Upsync: container lookup failed: %d", (int)errCode);
+            m_gatherFailed = true;
+        }
         BuildAndSendRequest();
     }
     return MojErrNone;
@@ -1231,6 +1238,11 @@ void SyncCommand::StartLocalChangesQuery()
                                      UpsyncRevProp(), m_upsyncWatermark, m_localChangesPage);
     if (err != MojErrNone) {
         MojLogError(s_log, "Upsync: GetLocalChanges failed to issue: %d", (int)err);
+        m_localAdds.clear();
+        m_localChanges.clear();
+        m_localDeletes.clear();
+        m_clientIdToId.clear();
+        m_gatherFailed = true;
         BuildAndSendRequest();
     }
 }
@@ -1246,6 +1258,7 @@ MojErr SyncCommand::GatherLocalChangesResponse(MojObject& response, MojErr errCo
         m_localDeletes.clear();
         m_clientIdToId.clear();
         m_upsyncEnabled = false;
+        m_gatherFailed = true;
         BuildAndSendRequest();
         return MojErrNone;
     }
@@ -2240,7 +2253,10 @@ void SyncCommand::SaveItemsToDatabase()
         return;
     }
     if (m_completeDeferred) {
-        if (m_uploadUnacknowledged) {
+        if (m_uploadUnacknowledged || m_gatherFailed) {
+            // The watermark stays: moved to the highest revision, it would
+            // step over local changes the server has not taken, or that
+            // could not even be read, and they would never be uploaded.
             FinishSync();
         } else {
             FinalizeUpsyncWatermark();

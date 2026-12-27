@@ -109,6 +109,12 @@ Tests that pin a fixed bug:
   `Failure()` does not double-release. Without the fix the manager's ten
   active slots leaked over a long session and the client wedged in
   State_Syncing, stranding searchGal/sendMail
+- `SyncUploadTest.FailedGatherLeavesTheChangesForTheNextSync`,
+  `GatherFailingHalfWayUploadsNothing`,
+  `FailedContainerLookupLeavesTheChangesForTheNextSync`: a Sync that could
+  not read the local changes leaves the folder's upload watermark alone.
+  It used to move it to the highest revision anyway, and the changes it had
+  not read were never uploaded
 
 Fixed without a test, as nothing here can drive them yet (there is no SMTP
 or IMAP session mock): SMTP's RCPT TO reply codes, the SMTP reply fields
