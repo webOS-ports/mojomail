@@ -35,21 +35,9 @@
 #include <sys/types.h>
 #include <strings.h>
 #include <cstdio>
-#include <cstdarg>
 #include <string>
 
 MojLogger EasBusDispatcher::s_log("com.palm.eas.dispatcher");
-
-// TEMP file-based diagnostics: MojLog isn't reaching pmlog and dbus-activated
-// instances lose stderr, so append to a file we can always read back.
-static void EasDbg(const char* fmt, ...)
-{
-    FILE* f = fopen("/tmp/eas-dbg.txt", "a");
-    if (!f) return;
-    va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
-    fputc('\n', f);
-    fclose(f);
-}
 
 namespace {
 
@@ -203,22 +191,7 @@ MojErr EasBusDispatcher::open()
 
     // Add methods to the service
     MojErr err = addMethods(s_methods);
-    EasDbg("dispatcher open(): addMethods err=%d", (int)err);
     MojErrCheck(err);
-
-    // SELFTEST: is get(key, MojObject&) usable at all in this binary? (isolates
-    // ABI mismatch vs a payload-specific problem for the ValidateAccount crash)
-    {
-        MojObject t;
-        (void)t.fromJson("{\"a\":{\"b\":1},\"s\":\"hi\"}");
-        EasDbg("SELFTEST fromJson done");
-        MojObject sub;
-        bool f = t.get("a", sub);
-        EasDbg("SELFTEST get(MojObject&) survived found=%d", (int)f);
-        MojString sv; bool sf = false;
-        (void)t.get("s", sv, sf);
-        EasDbg("SELFTEST get(MojString&) survived found=%d val=%s", (int)sf, sf ? sv.data() : "?");
-    }
 
     return MojErrNone;
 }
@@ -671,26 +644,14 @@ MojErr EasBusDispatcher::ValidateAccount(MojServiceMessage* msg, MojObject& payl
 {
     MojLogTrace(m_log);
     MojLogInfo(m_log, "ValidateAccount called");
-    EasDbg("ValidateAccount ENTER");
-
-    // Log the full incoming payload so we can see the wizard's exact schema.
-    MojString json;
-    if (payload.toJson(json) == MojErrNone) {
-        MojLogInfo(m_log, "ValidateAccount payload: %s", json.data());
-        EasDbg("ValidateAccount payload: %s", json.data());
-    }
 
     // Credentials/config can arrive at the top level or nested under config/credentials
     // depending on the wizard path — extract defensively from all of them.
     MojObject config, creds;
-    EasDbg("cp: before config get");
-    bool haveConfig = payload.get("config", config);
-    EasDbg("cp: after config get (found=%d)", (int)haveConfig);
-    bool haveCreds = payload.get("credentials", creds);
-    EasDbg("cp: after creds get (found=%d)", (int)haveCreds);
+    (void)payload.get("config", config);
+    (void)payload.get("credentials", creds);
 
     std::string server, username, domain, password, email;
-    EasDbg("cp: before GetStr block");
     (void)(GetStr(payload, "serverUrl", server) || GetStr(payload, "server", server) ||
            GetStr(payload, "url", server)       || GetStr(payload, "hostname", server) ||
            GetStr(config,  "serverUrl", server) || GetStr(config,  "server", server) ||
@@ -750,31 +711,22 @@ MojErr EasBusDispatcher::ValidateAccount(MojServiceMessage* msg, MojObject& payl
         return MojErrNone;
     }
 
-    EasDbg("parsed server=%s user=%s domain=%s hasPassword=%d",
-           server.c_str(), username.c_str(), domain.c_str(), (int)!password.empty());
 
     std::string serverUsed, errMsg;
     long httpCode = EasValidateProbe(account, serverUsed, errMsg);
-    EasDbg("probe serverUsed=%s -> HTTP %ld err=%s", serverUsed.c_str(), httpCode, errMsg.c_str());
-    EasDbg("cp: before MojLogInfo");
     MojLogInfo(m_log,
                "ValidateAccount probe: server=%s user=%s hasPassword=%d hasToken=%d -> HTTP %ld %s",
                serverUsed.c_str(), username.c_str(), (int)!password.empty(),
                (int)!account.GetAccessToken().empty(), httpCode, errMsg.c_str());
-    EasDbg("cp: after MojLogInfo");
 
     if (httpCode == 200) {
         MojLogInfo(m_log, "ValidateAccount: SUCCESS");
         reply.putBool("returnValue", true);
     } else if (httpCode == 401 || httpCode == 403) {
-        EasDbg("cp: before putBool");
         reply.putBool("returnValue", false);
-        EasDbg("cp: before putInt");
         reply.putInt("errorCode", MailError::BAD_USERNAME_OR_PASSWORD);
-        EasDbg("cp: before putString");
         reply.putString("errorText",
             "Authentication rejected by the server (HTTP 401). Office 365 requires OAuth2 modern auth.");
-        EasDbg("cp: after putString");
     } else if (httpCode == 0) {
         reply.putBool("returnValue", false);
         reply.putInt("errorCode", MailError::CONNECTION_FAILED);
@@ -786,9 +738,7 @@ MojErr EasBusDispatcher::ValidateAccount(MojServiceMessage* msg, MojObject& payl
         reply.putInt("errorCode", MailError::INTERNAL_ERROR);
         reply.putString("errorText", buf);
     }
-    EasDbg("cp: before msg->reply");
     msg->reply(reply);
-    EasDbg("cp: after msg->reply");
     return MojErrNone;
 }
 
@@ -1470,7 +1420,6 @@ MojErr EasBusDispatcher::Status(MojServiceMessage* msg, MojObject& payload)
 {
     MojLogTrace(m_log);
     MojLogInfo(m_log, "Status called");
-    EasDbg("Status ENTER");
 
     MojObject reply;
     reply.putBool("returnValue", true);

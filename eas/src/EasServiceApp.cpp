@@ -23,17 +23,9 @@
 
 #include <cstdio>
 
-// main() and the crash handler live in EasMain.cpp, which is not part of the
+// main() lives in EasMain.cpp, which is not part of the
 // mojomail-eas-core object library the unit tests link (so they can supply their
 // own gtest main). Everything else in this file is in that library.
-
-// TEMP: prove whether the glib main loop is actually pumping.
-static gboolean EasGmainTick(gpointer)
-{
-    FILE* f = fopen("/tmp/eas-dbg.txt", "a");
-    if (f) { fprintf(f, "gmain TICK\n"); fclose(f); }
-    return TRUE;
-}
 
 const char* const EasServiceApp::ServiceName = "com.palm.eas";
 
@@ -74,7 +66,6 @@ MojErr EasServiceApp::open()
     MojErrCheck(err);
 
     fprintf(stderr, "mojomail-eas running!\n");
-    g_timeout_add(2000, EasGmainTick, NULL);   // TEMP: does the loop pump?
 
     return MojErrNone;
 }
