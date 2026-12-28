@@ -124,8 +124,14 @@ std::string EasFolder::GetCollectionClass() const
 
         case EasFolderType::DefaultContacts:
         case EasFolderType::UserContacts:
-        case EasFolderType::RecipientCache:
             return "Contacts";
+
+        // The recipient information cache ("RI", type 19) is not a folder of
+        // contacts: Exchange Online answers a Contacts Sync of it with status
+        // 4, and a Ping that watches it comes back at once, every time. It has
+        // no class here, so it is neither synced nor watched.
+        case EasFolderType::RecipientCache:
+            return "";
 
         case EasFolderType::DefaultTasks:
         case EasFolderType::UserTasks:
@@ -164,8 +170,7 @@ bool EasFolder::IsCalendarFolder() const
 bool EasFolder::IsContactsFolder() const
 {
     return m_type == EasFolderType::DefaultContacts ||
-           m_type == EasFolderType::UserContacts ||
-           m_type == EasFolderType::RecipientCache;
+           m_type == EasFolderType::UserContacts;
 }
 
 bool EasFolder::IsTasksFolder() const

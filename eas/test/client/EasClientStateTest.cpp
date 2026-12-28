@@ -855,12 +855,15 @@ TEST(EasClientSyncTest, SyncAccountSyncsEveryFolderOfASyncedClass)
 	folders.push_back(ServerFolder("20", "Projects", EasFolderType::UserMail));
 	folders.push_back(ServerFolder("21", "Journal", EasFolderType::DefaultJournal));
 	folders.push_back(ServerFolder("22", "Odd", EasFolderType::UserCreated));
+	// Exchange's recipient cache: a Contacts Sync of it is answered status 4.
+	folders.push_back(ServerFolder("RI", "RecipientInfo", EasFolderType::RecipientCache));
 	f.MakeIdle(folders);
 
 	f.client->SyncAccount();
 	EXPECT_EQ(EasClient::State_Syncing, f.client->GetState());
 	f.Settle();
-	// Inbox, Calendar, Contacts, Tasks, Projects: not Notes, Journal or Odd.
+	// Inbox, Calendar, Contacts, Tasks, Projects: not Notes, Journal, Odd
+	// or the recipient cache.
 	ASSERT_EQ(5u, f.client->syncs.size());
 	std::string collections;
 	for (size_t i = 0; i < f.client->syncs.size(); ++i) {

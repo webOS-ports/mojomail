@@ -113,7 +113,11 @@ bool HasError(const MojObject& account)
 TEST(EasClientPingTest, ThePingWatchesTheFoldersThatAreSynced)
 {
 	ClientFixture f;
-	f.MakeIdle(MailboxFolders());
+	std::vector<ServerFolder> mailbox = MailboxFolders();
+	// Not the recipient cache: watched, it ended every Ping at once on
+	// Exchange Online, with a Sync that failed (status 4) each time.
+	mailbox.push_back(ServerFolder("RI", "RecipientInfo", EasFolderType::RecipientCache));
+	f.MakeIdle(mailbox);
 	f.client->StartPing();
 	EXPECT_EQ(EasClient::State_Pinging, f.client->GetState());
 	EXPECT_TRUE(f.client->PingActive());

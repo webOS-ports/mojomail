@@ -1818,7 +1818,8 @@ void SyncCommand::ProcessSyncResponse()
             return;
 
         case 4:  // Protocol error
-            MojLogError(s_log, "Protocol error in Sync");
+            MojLogError(s_log, "Protocol error in Sync of folder %s (sync key %s)",
+                        m_folderServerId.c_str(), m_syncKey.c_str());
             if (!RetryRefusedUpload()) {
                 Failure(MailError::INTERNAL_ERROR, "Sync protocol error");
             }
