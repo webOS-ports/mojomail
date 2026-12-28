@@ -23,7 +23,10 @@
 // database and on the bus; what it answers, in the message.
 
 #include <gtest/gtest.h>
+#include "dispatcher/LoopbackServer.h"
 #include "dispatcher/TestDispatcher.h"
+#include <glib.h>
+#include <unistd.h>
 
 namespace {
 
@@ -250,6 +253,94 @@ TEST(EasDispatcherClientTest, ARemovedClientIsGoneAndTheNextCallMakesANewOne)
 	EXPECT_EQ(2u, f.dispatcher->ClientCount());
 	EXPECT_EQ(EasClient::State_NeedsAccountInfo, second->GetState());
 	(void) first;
+}
+
+// A client with a command on its way. The command refers to its client, so
+// the client has to be there until the command has come back; RemoveClient()
+// used to let go of it at once. It is out of the map and out of service from
+// the start, and gone once the command is back and the main loop has run.
+TEST(EasDispatcherClientTest, ARemovedClientIsKeptUntilItsCommandsAreBack)
+{
+	DispatcherFixture f;
+	MojRefCountedPtr<TestPingCommand> ping;
+	{
+		MojRefCountedPtr<TestEasClient> client = f.PushingClient();
+		ping = client->pings[0];
+		f.dispatcher->RemoveClient(StrObj("account-1"));
+		EXPECT_TRUE(client->IsShutdown());
+		EXPECT_FALSE(client->PingActive());
+	}
+	f.dispatcher->made.clear();
+	EXPECT_EQ(0u, f.dispatcher->ClientCount());
+	EXPECT_TRUE(ping->IsTransferAborted());
+	f.Settle();
+	ASSERT_EQ(1, TestEasClient::Live()) << "the client went while its Ping was still out";
+
+	// A call for the account in the meantime gets a client of its own.
+	EasClient* second = f.dispatcher->GetOrCreateClient(StrObj("account-1")).get();
+	f.dispatcher->made.clear();
+	EXPECT_EQ(2, TestEasClient::Live());
+
+	ping->ReplyAborted();
+	EXPECT_EQ(2, TestEasClient::Live()) << "the client went under the command that was completing";
+	f.Settle();
+	EXPECT_EQ(1, TestEasClient::Live());
+	EXPECT_EQ(second, f.dispatcher->GetOrCreateClient(StrObj("account-1")).get());
+	f.dispatcher->made.clear();
+}
+
+// Two of them, one done before the other: each goes when it is done.
+TEST(EasDispatcherClientTest, RemovedClientsGoOneByOneAsTheirCommandsComeBack)
+{
+	DispatcherFixture f;
+	MojRefCountedPtr<TestPingCommand> first = f.PushingClient("account-1")->pings[0];
+	MojRefCountedPtr<TestPingCommand> second = f.PushingClient("account-2")->pings[0];
+	f.dispatcher->RemoveClient(StrObj("account-1"));
+	f.dispatcher->RemoveClient(StrObj("account-2"));
+	f.dispatcher->made.clear();
+	f.Settle();
+	ASSERT_EQ(2, TestEasClient::Live());
+
+	second->ReplyAborted();
+	f.Settle();
+	EXPECT_EQ(1, TestEasClient::Live());
+	first->ReplyAborted();
+	f.Settle();
+	EXPECT_EQ(0, TestEasClient::Live());
+}
+
+// The service closes with removed clients still waiting for their commands.
+TEST(EasDispatcherClientTest, ClosingTheServiceLetsGoOfRemovedClientsToo)
+{
+	MojRefCountedPtr<TestPingCommand> ping;
+	{
+		DispatcherFixture f;
+		ping = f.PushingClient()->pings[0];
+		f.dispatcher->RemoveClient(StrObj("account-1"));
+		// The fixture closes the dispatcher and checks that no client is left.
+	}
+	EXPECT_EQ(0, TestEasClient::Live());
+}
+
+// Closing shuts the clients down first: a Ping on the wire is held by the
+// server for minutes, and close() waits for the transfers.
+TEST(EasDispatcherClientTest, ClosingTheServiceStopsWhatItsClientsHaveOut)
+{
+	DispatcherFixture f;
+	MojRefCountedPtr<TestEasClient> client = f.PushingClient();
+	MojRefCountedPtr<TestPingCommand> ping = client->pings[0];
+	f.dispatcher->made.clear();
+
+	// (The fixture closes it once more, which is nothing.)
+	EXPECT_EQ(MojErrNone, f.dispatcher->close());
+	EXPECT_TRUE(client->IsShutdown());
+	EXPECT_TRUE(ping->IsTransferAborted());
+	EXPECT_FALSE(client->PingActive());
+	EXPECT_EQ(0u, f.dispatcher->ClientCount());
+	// The test's own references are the last.
+	ping.reset();
+	client.reset();
+	EXPECT_EQ(0, TestEasClient::Live());
 }
 
 TEST(EasDispatcherClientTest, ClosingTheServiceLetsEveryClientGo)
@@ -558,13 +649,13 @@ TEST(EasDispatcherAccountTest, AccountUpdatedWithoutATokenAsksTheAccountsService
 // accountEnabled, accountDeleted
 // ---------------------------------------------------------------------------
 
-// Enabling and disabling is not implemented: the call is answered, and the
-// account's client is there afterwards.
-TEST(EasDispatcherAccountTest, AccountEnabledAnswersAndStartsNothing)
+// Without a true or a false there is nothing to do: the call is answered,
+// as it always was, and the account's client is as it was.
+TEST(EasDispatcherAccountTest, AccountEnabledWithoutAYesOrNoChangesNothing)
 {
 	const char* const payloads[] = {
-		"{\"accountId\":\"account-1\"}", "{\"accountId\":\"account-1\",\"enabled\":false}",
-		"{\"accountId\":\"account-1\",\"enabled\":true}", "{\"accountId\":\"account-1\",\"enabled\":\"no\"}"
+		"{\"accountId\":\"account-1\"}", "{\"accountId\":\"account-1\",\"enabled\":\"no\"}",
+		"{\"accountId\":\"account-1\",\"enabled\":0}", "{\"accountId\":\"account-1\",\"enabled\":null}"
 	};
 	for (size_t i = 0; i < 4; ++i) {
 		SCOPED_TRACE(payloads[i]);
@@ -577,6 +668,82 @@ TEST(EasDispatcherAccountTest, AccountEnabledAnswersAndStartsNothing)
 	}
 }
 
+// enabled false: the account's push stops, and a sync that is asked for
+// afterwards starts nothing.
+TEST(EasDispatcherAccountTest, ADisabledAccountNeitherPushesNorSyncs)
+{
+	DispatcherFixture f;
+	MojRefCountedPtr<TestEasClient> client = f.PushingClient();
+
+	FakeMessagePtr msg = f.Call("accountEnabled", "{\"accountId\":\"account-1\",\"enabled\":false}");
+	EXPECT_EQ("{\"returnValue\":true}", ToJson(msg->Last()));
+	EXPECT_EQ(EasClient::State_Disabled, client->GetState());
+	EXPECT_FALSE(client->PingActive());
+	EXPECT_TRUE(client->pings[0]->IsTransferAborted());
+	client->pings[0]->ReplyAborted();
+	f.Settle();
+
+	EXPECT_TRUE(f.Call("syncAccount", "{\"accountId\":\"account-1\"}")->Ok());
+	f.Settle();
+	EXPECT_EQ(EasClient::State_Disabled, client->GetState());
+	EXPECT_EQ(1u, client->CommandsMade());
+	// The same client: disabling does not let go of it.
+	EXPECT_EQ(client.get(), f.Client().get());
+}
+
+// The service was started for the call: the client is made disabled, and
+// reads nothing.
+TEST(EasDispatcherAccountTest, AnAccountDisabledOnAFreshServiceStaysQuiet)
+{
+	DispatcherFixture f;
+	f.StoreAccount();
+	f.StoreFolder("account-1", "5", "Inbox", EasFolderType::DefaultInbox);
+	EXPECT_TRUE(f.Call("accountEnabled", "{\"accountId\":\"account-1\",\"enabled\":false}")->Ok());
+	EXPECT_TRUE(f.Call("syncAccount", "{\"accountId\":\"account-1\"}")->Ok());
+	f.Settle();
+	EXPECT_EQ(EasClient::State_Disabled, f.Client()->GetState());
+	EXPECT_EQ(0u, f.db->CallCount("GetAccount"));
+	EXPECT_EQ(0u, f.Client()->CommandsMade());
+}
+
+// enabled true after false: the account syncs, and pushes when that is done.
+TEST(EasDispatcherAccountTest, AnAccountEnabledAgainSyncsAndPushes)
+{
+	DispatcherFixture f;
+	MojRefCountedPtr<TestEasClient> client = f.PushingClient();
+	EXPECT_TRUE(f.Call("accountEnabled", "{\"accountId\":\"account-1\",\"enabled\":false}")->Ok());
+	client->pings[0]->ReplyAborted();
+	f.Settle();
+
+	FakeMessagePtr msg = f.Call("accountEnabled", "{\"accountId\":\"account-1\",\"enabled\":true}");
+	EXPECT_EQ("{\"returnValue\":true}", ToJson(msg->Last()));
+	f.Settle();
+	EXPECT_EQ(EasClient::State_Syncing, client->GetState());
+	ASSERT_EQ(1u, client->syncs.size());
+	client->syncs[0]->Reply(AcceptAll(client->syncs[0]->LastRequest(), 0));
+	f.Settle();
+	EXPECT_EQ(EasClient::State_Pinging, client->GetState());
+	EXPECT_EQ(2u, client->pings.size());
+}
+
+// enabled true on a fresh service, for an account that is stored: it is
+// loaded and synced, as for a syncAccount.
+TEST(EasDispatcherAccountTest, AnAccountEnabledOnAFreshServiceIsLoadedAndSynced)
+{
+	DispatcherFixture f;
+	f.StoreAccount();
+	f.StoreFolder("account-1", "5", "Inbox", EasFolderType::DefaultInbox);
+	EXPECT_TRUE(f.Call("accountEnabled", "{\"accountId\":\"account-1\",\"enabled\":true}")->Ok());
+	// The Accounts service says it once for each capability.
+	EXPECT_TRUE(f.Call("accountEnabled", "{\"accountId\":\"account-1\",\"enabled\":true}")->Ok());
+	EXPECT_TRUE(f.Call("accountEnabled", "{\"accountId\":\"account-1\",\"enabled\":true}")->Ok());
+	f.Settle();
+	EXPECT_EQ(1u, f.db->CallCount("GetAccount"));
+	EXPECT_EQ(EasClient::State_Syncing, f.Client()->GetState());
+	EXPECT_EQ(1u, f.Client()->syncs.size());
+	EXPECT_EQ(0u, f.db->DoubleConnects());
+}
+
 TEST(EasDispatcherAccountTest, AccountDeletedRemovesTheAccountsDataAndStopsItsPush)
 {
 	DispatcherFixture f;
@@ -586,30 +753,75 @@ TEST(EasDispatcherAccountTest, AccountDeletedRemovesTheAccountsDataAndStopsItsPu
 	f.StoreFolder("account-2", "5", "Inbox", EasFolderType::DefaultInbox);
 
 	// The account is in use: its push is running.
-	MojRefCountedPtr<TestEasClient> client = f.WarmClient("account-1");
-	client->GetAccount()->SetSyncFrequency(0);
-	EasFolder inbox;
-	inbox.SetServerId("5");
-	inbox.SetType(EasFolderType::DefaultInbox);
-	client->AddFolder(inbox);
-	client->StartPing();
-	f.Settle();
-	ASSERT_TRUE(client->PingActive());
-	ASSERT_EQ(1u, client->pings.size());
+	MojRefCountedPtr<TestEasClient> client = f.PushingClient("account-1");
+	MojRefCountedPtr<TestPingCommand> ping = client->pings[0];
 
 	FakeMessagePtr msg = f.Call("accountDeleted", "{\"accountId\":\"account-1\"}");
 	EXPECT_EQ("{\"returnValue\":true}", ToJson(msg->Last()));
 	EXPECT_FALSE(client->PingActive());
+	EXPECT_TRUE(client->IsShutdown());
+	EXPECT_TRUE(ping->IsTransferAborted());
+	// The service has no client for the account any more.
+	EXPECT_EQ(0u, f.dispatcher->ClientCount());
 	f.Settle();
 
 	ASSERT_EQ(1u, f.AccountRows().size());
 	EXPECT_EQ("account-2", StrOf(f.AccountRows()[0], "accountId"));
 	ASSERT_EQ(1u, f.db->Rows(kFolderKind).size());
 	EXPECT_EQ("account-2", StrOf(f.db->Rows(kFolderKind)[0], "accountId"));
-	// The client stays until the service stops: its deletes were still out
-	// when the method returned.
-	EXPECT_EQ(1u, f.dispatcher->ClientCount());
 	EXPECT_EQ(0u, f.db->DoubleConnects());
+
+	// The Ping comes back stopped: it does not write the account again, and
+	// then the client itself goes.
+	ping->ReplyAborted();
+	client.reset();
+	f.dispatcher->made.clear();
+	f.Settle();
+	EXPECT_EQ(1u, f.AccountRows().size());
+	EXPECT_EQ(0, TestEasClient::Live());
+}
+
+// The method returns with the deletes still out, and nothing else holds the
+// client: the deletes do, until they are answered.
+TEST(EasDispatcherAccountTest, ADeletedAccountsClientStaysUntilItsDataIsGone)
+{
+	DispatcherFixture f;
+	f.StoreAccount("account-1");
+	f.StoreFolder("account-1", "5", "Inbox", EasFolderType::DefaultInbox);
+	(void) f.WarmClient("account-1");
+
+	EXPECT_TRUE(f.Call("accountDeleted", "{\"accountId\":\"account-1\"}")->Ok());
+	f.dispatcher->made.clear();
+	EXPECT_EQ(0u, f.dispatcher->ClientCount());
+	EXPECT_EQ(1, TestEasClient::Live());
+	f.Settle();
+	EXPECT_TRUE(f.AccountRows().empty());
+	EXPECT_TRUE(f.db->Rows(kFolderKind).empty());
+	EXPECT_EQ(0, TestEasClient::Live());
+}
+
+// A syncAccount that was on its way when the account was deleted: a new
+// client looks for the account, finds none and syncs nothing. The one that
+// stayed in the service used to sync the deleted account from memory.
+TEST(EasDispatcherAccountTest, ASyncAfterTheAccountWasDeletedFindsNoAccount)
+{
+	DispatcherFixture f;
+	f.StoreAccount("account-1");
+	f.StoreFolder("account-1", "5", "Inbox", EasFolderType::DefaultInbox);
+	MojRefCountedPtr<TestEasClient> old = f.PushingClient("account-1");
+	EXPECT_TRUE(f.Call("accountDeleted", "{\"accountId\":\"account-1\"}")->Ok());
+	old->pings[0]->ReplyAborted();
+	f.Settle();
+
+	EXPECT_TRUE(f.Call("syncAccount", "{\"accountId\":\"account-1\"}")->Ok());
+	f.Settle();
+	MojRefCountedPtr<TestEasClient> fresh = f.Client("account-1");
+	EXPECT_NE(old.get(), fresh.get());
+	EXPECT_EQ(1u, f.db->CallCount("GetAccount"));
+	EXPECT_TRUE(fresh->syncs.empty());
+	EXPECT_TRUE(fresh->pings.empty());
+	EXPECT_EQ(1u, old->CommandsMade());
+	EXPECT_TRUE(f.AccountRows().empty());
 }
 
 // Deleted twice (the Accounts service repeats a callback that timed out), and
@@ -624,7 +836,10 @@ TEST(EasDispatcherAccountTest, AccountDeletedTwiceAndForAnUnknownAccount)
 	f.Settle();
 	EXPECT_TRUE(f.AccountRows().empty());
 	EXPECT_EQ(0u, f.db->DoubleConnects());
-	EXPECT_EQ(2u, f.dispatcher->ClientCount());
+	// Each call made a client for its purge and let go of it.
+	EXPECT_EQ(0u, f.dispatcher->ClientCount());
+	f.dispatcher->made.clear();
+	EXPECT_EQ(0, TestEasClient::Live());
 }
 
 // ---------------------------------------------------------------------------
@@ -896,12 +1111,14 @@ TEST(EasDispatcherBridgeTest, ARefusalOfTheAccountsServiceGoesBackToTheCaller)
 	EXPECT_EQ(0u, f.dispatcher->ClientCount());
 }
 
-// An answer that names no account: there is nothing to sync.
+// An answer that names no account: there is nothing to sync, and the caller
+// is told so. It used to get returnValue true and no accountId.
 TEST(EasDispatcherBridgeTest, AnAnswerWithoutAnAccountIdStartsNoClient)
 {
 	const char* const replies[] = {
 		"{\"returnValue\":true}", "{\"returnValue\":true,\"result\":{}}",
-		"{\"returnValue\":true,\"result\":\"created\"}", "{\"returnValue\":true,\"result\":[]}"
+		"{\"returnValue\":true,\"result\":\"created\"}", "{\"returnValue\":true,\"result\":[]}",
+		"{\"returnValue\":true,\"result\":{\"_id\":\"\"}}", "{\"returnValue\":true,\"result\":{\"_id\":7}}"
 	};
 	for (size_t i = 0; i < sizeof(replies) / sizeof(replies[0]); ++i) {
 		SCOPED_TRACE(replies[i]);
@@ -909,6 +1126,10 @@ TEST(EasDispatcherBridgeTest, AnAnswerWithoutAnAccountIdStartsNoClient)
 		FakeMessagePtr msg = f.Call("createBridgeAccount", kBridge);
 		f.service.Reply("createAccount", 0, replies[i]);
 		ASSERT_EQ(1u, msg->Count());
+		EXPECT_TRUE(msg->Failed());
+		EXPECT_EQ("createAccount returned no account id", msg->ErrorText());
+		MojObject none;
+		EXPECT_FALSE(msg->Last().get("accountId", none));
 		EXPECT_EQ(0u, f.dispatcher->ClientCount());
 		EXPECT_FALSE(f.dispatcher->CreatePending());
 		// The next one starts clean.
@@ -954,4 +1175,113 @@ TEST(EasDispatcherBridgeTest, TheAccountIsSeededEvenWhenTheCallerIsGone)
 	f.service.Reply("createAccount", 0, "{\"returnValue\":true,\"result\":{\"_id\":\"acc-1\"}}");
 	EXPECT_TRUE(f.HasClient("acc-1"));
 	EXPECT_FALSE(f.dispatcher->CreatePending());
+}
+
+// ---------------------------------------------------------------------------
+// A client that goes with a transfer on the wire
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A client in push mode whose Ping is a real one, sent to a server inside
+// the test that holds it the way an Exchange server holds a Ping.
+MojRefCountedPtr<TestEasClient> PingOnTheWire(DispatcherFixture& f, LoopbackServer& server)
+{
+	server.Hold();
+	MojRefCountedPtr<TestEasClient> client = f.WarmClient("account-1", server.Url());
+	client->GetAccount()->SetSyncFrequency(0);
+	EasFolder inbox;
+	inbox.SetServerId("5");
+	inbox.SetType(EasFolderType::DefaultInbox);
+	inbox.SetSyncKey("K1");
+	client->AddFolder(inbox);
+	client->realPings = true;
+	// Left alone, the transfer gives up after this long (seconds), not after
+	// a heartbeat: a test that fails does so in reasonable time.
+	client->realPingTimeout = 20;
+	client->StartPing();
+	EXPECT_EQ(1u, client->sentPings.size());
+	return client;
+}
+
+template <class CONDITION>
+bool WaitFor(DispatcherFixture& f, CONDITION condition, int seconds = 8)
+{
+	const gint64 deadline = g_get_monotonic_time() + seconds * G_USEC_PER_SEC;
+	for (;;) {
+		f.Settle();
+		if (condition()) {
+			return true;
+		}
+		if (g_get_monotonic_time() > deadline) {
+			return false;
+		}
+		usleep(5 * 1000);
+	}
+}
+
+} // namespace
+
+// The account is deleted while its Ping is held by the server. Nothing but
+// the transfer and the deletes refers to the client afterwards: the transfer
+// is stopped (the server sees the connection close), comes back on the main
+// loop to a client that is still there, and then the client goes.
+TEST(EasDispatcherWireTest, AnAccountDeletedWithItsPingOnTheWireLetsItsClientGo)
+{
+	LoopbackServer server;
+	DispatcherFixture f;
+	f.StoreAccount("account-1");
+	{
+		MojRefCountedPtr<TestEasClient> client = PingOnTheWire(f, server);
+		ASSERT_TRUE(WaitFor(f, [&]() { return server.Requests().size() >= 1; }));
+	}
+
+	const gint64 deleted = g_get_monotonic_time();
+	EXPECT_TRUE(f.Call("accountDeleted", "{\"accountId\":\"account-1\"}")->Ok());
+	f.dispatcher->made.clear();
+	EXPECT_EQ(0u, f.dispatcher->ClientCount());
+	EXPECT_EQ(1, TestEasClient::Live());
+
+	ASSERT_TRUE(WaitFor(f, [&]() { return TestEasClient::Live() == 0; }));
+	EXPECT_LT(g_get_monotonic_time() - deleted, 5 * G_USEC_PER_SEC);
+	EXPECT_TRUE(WaitFor(f, [&]() { return server.HungUp() == 1; }));
+	EXPECT_TRUE(f.AccountRows().empty());
+	EXPECT_EQ(1u, server.Requests().size());
+}
+
+// The service closes with a Ping on the wire. close() waits for the
+// transfers to end, so it has to end them: it used to wait out the Ping.
+TEST(EasDispatcherWireTest, ClosingTheServiceEndsAPingOnTheWire)
+{
+	LoopbackServer server;
+	DispatcherFixture f;
+	{
+		MojRefCountedPtr<TestEasClient> client = PingOnTheWire(f, server);
+		ASSERT_TRUE(WaitFor(f, [&]() { return server.Requests().size() >= 1; }));
+	}
+	f.dispatcher->made.clear();
+
+	const gint64 closing = g_get_monotonic_time();
+	EXPECT_EQ(MojErrNone, f.dispatcher->close());
+	EXPECT_LT(g_get_monotonic_time() - closing, 5 * G_USEC_PER_SEC);
+	EXPECT_EQ(0u, f.dispatcher->ClientCount());
+	// The transfer is over and waits for the main loop, with its client.
+	EXPECT_EQ(1, TestEasClient::Live());
+	EXPECT_TRUE(WaitFor(f, [&]() { return TestEasClient::Live() == 0; }));
+	EXPECT_TRUE(WaitFor(f, [&]() { return server.HungUp() == 1; }));
+}
+
+// The same, and the dispatcher itself is gone before the main loop delivers
+// the transfer: the client must not look for it.
+TEST(EasDispatcherWireTest, ATransferDeliveredAfterTheDispatcherIsGoneFindsItsClient)
+{
+	LoopbackServer server;
+	{
+		DispatcherFixture f;
+		MojRefCountedPtr<TestEasClient> client = PingOnTheWire(f, server);
+		ASSERT_TRUE(WaitFor(f, [&]() { return server.Requests().size() >= 1; }));
+		// The fixture closes and destroys the dispatcher, runs the main loop,
+		// and checks that no client is left.
+	}
+	EXPECT_EQ(0, TestEasClient::Live());
 }

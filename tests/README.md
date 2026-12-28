@@ -80,6 +80,15 @@ attachment Fetch, talk to `LoopbackServer`, an HTTP server on 127.0.0.1 inside
 the test; attachments are written under a directory of the test's
 (`AttachmentRoot()` is virtual).
 
+A client that is taken out of service (`EasClientStopTest.cpp`: `Shutdown()`
+for a deleted account or a closing service, `Disable()`/`Enable()` for
+accountEnabled) is checked for what it stops, what it fails and what no
+longer moves it. That the dispatcher keeps a removed client until its
+commands are back is counted in live clients (`TestEasClient::Live()`), and
+`EasDispatcherWireTest` deletes an account and closes the service with a real
+Ping held on the wire, which under ASan and TSan is where a client freed too
+early shows.
+
 Not driven by any test: SendMail, MoveEmail, DeleteEmail, MeetingResponse and
 GalSearch beyond being queued by their bus methods; exchangeCode's token
 request and validateAccount for an account without a server (both go to

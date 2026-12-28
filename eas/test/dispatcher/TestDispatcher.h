@@ -73,6 +73,9 @@ public:
 	// A client past its handshake, idle, with its account on server.
 	MojRefCountedPtr<TestEasClient> WarmClient(const std::string& accountId = "account-1",
 											   const std::string& server = "https://eas.example.invalid");
+	// A warm client in push mode with an inbox, its Ping out and unanswered
+	// (pings[0]).
+	MojRefCountedPtr<TestEasClient> PushingClient(const std::string& accountId = "account-1");
 	// Answer the database and run the main loop until both are quiet.
 	void Settle();
 

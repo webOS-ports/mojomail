@@ -147,6 +147,9 @@ public:
 	void ReplyBody(int httpStatus, const std::vector<unsigned char>& body);
 	void ReplyHttp(int httpStatus);
 	void ReplyTransportError();
+	// The transfer comes back the way a cancelled one does: stopped by the
+	// progress callback, with no answer.
+	void ReplyAborted();
 
 	bool Failed() const { return m_failures > 0; }
 	int Failures() const { return m_failures; }

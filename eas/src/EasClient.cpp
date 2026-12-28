@@ -205,6 +205,10 @@ void EasClient::QueueCommand(MojRefCountedPtr<EasCommand> command)
     if (m_state == State_Shutdown || m_state == State_Disabled) {
         MojLogWarning(m_log, "Cannot queue command - client is %s",
                       GetStateName(m_state));
+        // Fail it rather than drop it: a command that answers a bus call (a
+        // searchGal) answers it from there, and its caller is not left waiting.
+        command->Cancel();
+        command->Failure(MailError::CONNECTION_FAILED, "Account is disabled");
         return;
     }
 
@@ -300,6 +304,16 @@ void EasClient::CommandComplete(Command* command)
 
     // Remove from command manager
     m_commandManager->CommandComplete(command);
+
+    if (m_state == State_Shutdown) {
+        // Out of service. When the last command has come back nothing refers
+        // to this client any more, and the dispatcher that kept it for them
+        // can let go (not from here: that command is still on the stack).
+        if (m_busDispatcher && m_commandManager->GetActiveCommandCount() == 0) {
+            m_busDispatcher->ClientDrained(this);
+        }
+        return;
+    }
 
     // A step of the handshake moves the state on before it completes
     // (OptionsSuccess() and so on). One that completes with the state where it
@@ -408,6 +422,11 @@ void EasClient::SyncFolder(const MojObject& folderId, bool reset)
     MojString folderIdStr;
     folderId.stringValue(folderIdStr);
     MojLogInfo(m_log, "SyncFolder requested: %s", folderIdStr.data());
+
+    if (IsStopped()) {
+        MojLogInfo(m_log, "SyncFolder ignored: client is %s", GetStateName(m_state));
+        return;
+    }
 
     // Match either the db8 _id (GetId) or the EAS server id (GetServerId), so a
     // caller can pass whichever it has (e.g. the "serverId" field from a folder
@@ -745,6 +764,115 @@ gint64 EasClient::MonotonicSeconds() const
     return g_get_monotonic_time() / G_USEC_PER_SEC;
 }
 
+void EasClient::Halt(State state)
+{
+    StopPing();
+    SetState(state);
+
+    m_syncAfterFolderSync = false;
+    m_foldersToSync.clear();
+    m_credentialsAccount.reset();
+
+    // The lookups whose answers would set the client going again. A purge
+    // and a save that are out are left to finish.
+    m_getAccountSlot.cancel();
+    m_readCredsSlot.cancel();
+    m_getAccountInfoSlot.cancel();
+    m_modifyCapsSlot.cancel();
+    m_loadFoldersSlot.cancel();
+
+    // The commands that wait their turn never get it: fail them, which
+    // answers the bus call of one that has one (a searchGal) and takes them
+    // off the queue. Copies, as each failure changes the queue.
+    typedef std::vector<CommandManager::CommandPtr> Commands;
+    std::pair<CommandManager::CommandConstIterator, CommandManager::CommandConstIterator> range =
+        m_commandManager->GetPendingCommandIterators();
+    const Commands pending(range.first, range.second);
+    for (Commands::const_iterator it = pending.begin(); it != pending.end(); ++it) {
+        // Everything QueueCommand() takes is an EasCommand.
+        EasCommand* command = static_cast<EasCommand*>(it->get());
+        command->Cancel();
+        command->Failure(MailError::CONNECTION_FAILED, "Request cancelled");
+    }
+
+    // The ones that run are told to stop. A transfer ends within about a
+    // second and its command fails as cancelled; a command that is past its
+    // transfer finishes what it is doing.
+    range = m_commandManager->GetActiveCommandIterators();
+    const Commands active(range.first, range.second);
+    for (Commands::const_iterator it = active.begin(); it != active.end(); ++it) {
+        (*it)->Cancel();
+    }
+}
+
+void EasClient::Shutdown()
+{
+    MojLogTrace(m_log);
+
+    if (m_state == State_Shutdown) {
+        return;
+    }
+    MojLogInfo(m_log, "Shutting down client for account %s", m_accountIdString.c_str());
+    m_seedAccount.reset();
+    Halt(State_Shutdown);
+}
+
+bool EasClient::HasActiveCommands() const
+{
+    return m_commandManager->GetActiveCommandCount() > 0;
+}
+
+void EasClient::Disable()
+{
+    MojLogTrace(m_log);
+
+    if (IsStopped()) {
+        return;
+    }
+    MojLogInfo(m_log, "Account %s disabled: no push, no sync", m_accountIdString.c_str());
+    m_seedAccount.reset();
+    Halt(State_Disabled);
+}
+
+void EasClient::Enable()
+{
+    MojLogTrace(m_log);
+
+    if (m_state != State_Disabled) {
+        // Not disabled. The Accounts service says "enabled" for a new account
+        // too, once for each capability and next to the accountCreated that
+        // seeds it: a client that is at work, or about to be seeded, is left
+        // alone. One that only sits there syncs.
+        if (!m_credentialsAccount.get() &&
+            (m_state == State_NeedsAccountInfo || m_state == State_Idle)) {
+            SyncAccount();
+        }
+        return;
+    }
+    MojLogInfo(m_log, "Account %s enabled", m_accountIdString.c_str());
+
+    if (m_seedAccount.get()) {
+        // A token came while the account was disabled: take it up as the seed
+        // it is, which reads the record, syncs and starts push.
+        boost::shared_ptr<EasAccount> seed = m_seedAccount;
+        SetState(State_NeedsAccountInfo);
+        SeedAccount(seed);
+        return;
+    }
+
+    if (m_account) {
+        // Carry on from what the account has: SetAccount() works out which
+        // step of the handshake, if any, is still to do, and starts it.
+        SetState(State_GettingAccount);
+        SetAccount(m_account);
+    } else {
+        SetState(State_NeedsAccountInfo);
+    }
+    // Idle: syncs now. Otherwise the sync is remembered, and the account is
+    // loaded if it has not been.
+    SyncAccount();
+}
+
 void EasClient::PurgeAccountData()
 {
     MojLogTrace(m_log);
@@ -1030,7 +1158,16 @@ void EasClient::SeedAccount(const boost::shared_ptr<EasAccount>& account)
     // (keeping its _id/_rev and OPTIONS/Provision/FolderSync state so we do not
     // re-provision), or uses `account` as-is for a genuine first login. The record
     // is created on the first SaveAccountToDatabase() during that handshake.
+    if (m_state == State_Shutdown) {
+        MojLogInfo(m_log, "Seed for %s ignored: the client is shut down", m_accountIdString.c_str());
+        return;
+    }
     m_seedAccount = account;
+    if (m_state == State_Disabled) {
+        // Not now. Enable() takes it up (see there).
+        MojLogInfo(m_log, "Seed for %s kept: the account is disabled", m_accountIdString.c_str());
+        return;
+    }
     // A Ping that is out carries the token this seed replaces, and the client
     // leaves the state its answer is waited in: end it. Push starts again
     // after the sync the seed leads to.
@@ -1049,10 +1186,14 @@ void EasClient::SeedAccountWithCredentials(const boost::shared_ptr<EasAccount>& 
 {
     MojLogTrace(m_log);
 
+    if (m_state == State_Shutdown) {
+        return;
+    }
+
     // Hold the (tokenless) account and ask the Accounts service for the bearer
     // token it stored in its keystore at createAccount time. ReadCredentialsResponse
     // injects the token and seeds the handshake.
-    m_account = account;
+    m_credentialsAccount = account;
 
     MojObject payload;
     payload.put("accountId", m_accountId);
@@ -1065,6 +1206,7 @@ void EasClient::SeedAccountWithCredentials(const boost::shared_ptr<EasAccount>& 
         SendRequest(m_readCredsSlot, "com.palm.service.accounts", "readCredentials", payload);
     } catch (const std::exception& e) {
         MojLogError(m_log, "readCredentials request failed to send: %s", e.what());
+        m_credentialsAccount.reset();
         SetAccountError(MailError::INTERNAL_ERROR, "Could not request account credentials");
     }
 }
@@ -1075,6 +1217,7 @@ MojErr EasClient::ReadCredentialsResponse(MojObject& response, MojErr errCode)
 
     if (errCode != MojErrNone) {
         MojLogError(m_log, "readCredentials failed: %d", (int)errCode);
+        m_credentialsAccount.reset();
         SetAccountError(MailError::INTERNAL_ERROR, "Could not read account credentials");
         return MojErrNone;
     }
@@ -1087,19 +1230,22 @@ MojErr EasClient::ReadCredentialsResponse(MojObject& response, MojErr errCode)
         (void) GetNonEmptyString(credentials, "refreshToken", refreshToken);
     }
 
-    if (accessToken.empty() || !m_account) {
+    boost::shared_ptr<EasAccount> account = m_credentialsAccount;
+    m_credentialsAccount.reset();
+
+    if (accessToken.empty() || !account) {
         MojLogError(m_log, "readCredentials: no access token in credentials");
         SetAccountError(MailError::INTERNAL_ERROR, "No access token in account credentials");
         return MojErrNone;
     }
 
-    m_account->SetAccessToken(accessToken);
+    account->SetAccessToken(accessToken);
     if (!refreshToken.empty()) {
-        m_account->SetRefreshToken(refreshToken);
+        account->SetRefreshToken(refreshToken);
     }
 
     MojLogInfo(m_log, "Credentials fetched; seeding account %s", m_accountIdString.c_str());
-    SeedAccount(m_account);
+    SeedAccount(account);
     return MojErrNone;
 }
 
@@ -1245,6 +1391,11 @@ void EasClient::SaveAccountToDatabase()
     MojLogTrace(m_log);
 
     if (!m_dbInterface || !m_account) {
+        return;
+    }
+    if (m_state == State_Shutdown) {
+        // The account may just have been deleted: a command that still comes
+        // back must not write its record again.
         return;
     }
 
@@ -1473,6 +1624,10 @@ void EasClient::OptionsSuccess(float version, const std::string& serverType, boo
         SaveAccountToDatabase();
     }
 
+    if (IsStopped()) {
+        return;
+    }
+
     // Move to next state
     if (m_policyKey.empty()) {
         SetState(State_NeedsProvision);
@@ -1492,6 +1647,10 @@ void EasClient::ProvisionSuccess(const std::string& policyKey)
     if (m_account) {
         m_account->SetPolicyKey(m_policyKey);
         SaveAccountToDatabase();
+    }
+
+    if (IsStopped()) {
+        return;
     }
 
     // Move to folder sync
@@ -1556,8 +1715,12 @@ void EasClient::FolderSyncSuccess(const std::string& syncKey,
         SaveAccountToDatabase();
     }
 
-    // Move to idle
     m_foldersLoaded = true;
+    if (IsStopped()) {
+        return;
+    }
+
+    // Move to idle
     SetState(State_Idle);
 
     // A seed/refresh, a syncAccount or a syncFolder asked for a sync once the
@@ -1580,6 +1743,10 @@ void EasClient::FolderSyncKeyInvalid()
 void EasClient::FolderSyncRequired()
 {
     MojLogInfo(m_log, "FolderSync required - folder hierarchy changed");
+
+    if (IsStopped()) {
+        return;
+    }
 
     if (m_pingActive && TakePingResult()) {
         // It was a Ping that said so (status 7). That Ping is answered - it
@@ -1792,7 +1959,9 @@ void EasClient::SetAccountError(MailError::ErrorCode errorCode, const std::strin
         SaveAccountToDatabase();
     }
 
-    SetState(State_Error);
+    if (!IsStopped()) {
+        SetState(State_Error);
+    }
 }
 
 void EasClient::ClearAccountError()

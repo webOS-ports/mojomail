@@ -113,6 +113,32 @@ public:
     State GetState() const { return m_state; }
     void SetState(State state);
     bool IsShutdown() const { return m_state == State_Shutdown; }
+    // Shut down or disabled: nothing is started, and nothing that comes back
+    // moves the state.
+    bool IsStopped() const { return m_state == State_Shutdown || m_state == State_Disabled; }
+
+    // Take the client out of service for good: the account was deleted, or
+    // the service is closing. Push stops, the commands that wait are failed,
+    // the transfers of those that run are stopped, and the lookups the client
+    // has out are dropped. The commands that run still end by themselves, and
+    // each refers to this client: whoever lets go of it must keep it until
+    // HasActiveCommands() is false (EasBusDispatcher::RemoveClient() does).
+    // A purge that is under way (PurgeAccountData()) carries on.
+    void Shutdown();
+    bool HasActiveCommands() const;
+    // The dispatcher is going away (the service is closing). A client can
+    // outlive it by a moment: a transfer that has finished holds its client
+    // until the main loop has delivered it.
+    void DetachDispatcher() { m_busDispatcher = NULL; }
+
+    // accountEnabled. Disable() stops the client the way Shutdown() does, but
+    // it can be taken into service again: Enable() does, and syncs the account
+    // (which starts push for an account in push mode). Enable() on a client
+    // that is not disabled syncs the account if the client is doing nothing,
+    // and otherwise leaves it to what it is doing. A seed that arrives while
+    // the client is disabled (a refreshed token) is kept and used by Enable().
+    void Disable();
+    void Enable();
     const char* GetStateName(State state);
 
     // Command management
@@ -201,6 +227,8 @@ protected:
     void RunProvisionCommand();
     void RunFolderSyncCommand();
     void QueueSyncCommands();
+    // What Shutdown() and Disable() share.
+    void Halt(State state);
     // Run what SyncAccount()/SyncFolder() were asked for before the client was
     // ready (m_syncAfterFolderSync, m_foldersToSync). Called once it is idle
     // with its folders in memory.
@@ -295,6 +323,11 @@ protected:
     // so a re-seed or token refresh updates the one row in place instead of
     // creating a duplicate. Cleared as soon as GetAccountResponse() consumes it.
     boost::shared_ptr<EasAccount>           m_seedAccount;
+    // Account handed to SeedAccountWithCredentials() while its readCredentials
+    // request is out. It has no token yet, so it is kept apart from m_account:
+    // as m_account it replaced the account the client was working with, and a
+    // SetAccountError() in between saved it, tokenless, as the account record.
+    boost::shared_ptr<EasAccount>           m_credentialsAccount;
     boost::shared_ptr<CommandManager>       m_commandManager;
     boost::shared_ptr<PowerManager>         m_powerManager;
 

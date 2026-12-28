@@ -28,8 +28,10 @@
 #include "client/BusClient.h"
 #include "CommonErrors.h"
 #include <boost/shared_ptr.hpp>
+#include <glib.h>
 #include <map>
 #include <string>
+#include <vector>
 
 class EasClient;
 class EasConfig;
@@ -69,7 +71,13 @@ public:
 
     // Client management
     MojRefCountedPtr<EasClient> GetOrCreateClient(const MojObject& accountId);
+    // Take an account's client out of service and out of the map; the next
+    // request for the account makes a new one. The client is shut down
+    // (EasClient::Shutdown()), but its commands that are running refer to it
+    // until they have come back, so it is kept here until then. The client
+    // says when (ClientDrained()), and it is let go from the main loop.
     void RemoveClient(const MojObject& accountId);
+    void ClientDrained(EasClient* client);
 
     // Service access
     MojLunaService& GetService() { return m_service; }
@@ -122,6 +130,14 @@ protected:
     MojLunaService&                             m_service;
     boost::shared_ptr<DatabaseInterface>        m_dbInterface;
     std::map<MojObject, MojRefCountedPtr<EasClient>> m_clients;
+    // Clients RemoveClient() took out of m_clients while commands of theirs
+    // were running, and the idle source that lets go of the ones that are done.
+    std::vector<MojRefCountedPtr<EasClient> >        m_retiredClients;
+    guint                                            m_reapSource;
+    void ReapRetiredClients();
+    // Shut every client down and tell it this dispatcher is going.
+    void ReleaseClients();
+    static gboolean ReapCallback(gpointer data);
     MojLogger&                                  m_log;
 
     // In-flight createBridgeAccount → com.palm.service.accounts/createAccount call.

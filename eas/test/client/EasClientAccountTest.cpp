@@ -385,7 +385,8 @@ TEST(EasClientCredentialsTest, ATokenWithoutARefreshTokenKeepsTheOneTheAccountHa
 }
 
 // Without a token there is no account to run: every shape of "no token" ends
-// in an account error, and none of them seeds.
+// in an error, and none of them seeds. The client has no account yet, and
+// the one without a token does not become it: nothing is saved.
 TEST(EasClientCredentialsTest, WithoutATokenTheAccountIsInError)
 {
 	const char* const replies[] = {
@@ -410,8 +411,8 @@ TEST(EasClientCredentialsTest, WithoutATokenTheAccountIsInError)
 		f.bus.Call("readCredentials")->Reply(replies[i]);
 		f.Settle();
 		EXPECT_EQ(EasClient::State_Error, f.client->GetState());
-		EXPECT_TRUE(account->HasError());
-		EXPECT_EQ("No access token in account credentials", account->GetErrorText());
+		EXPECT_FALSE(f.client->GetAccount().get());
+		EXPECT_TRUE(f.AccountRows().empty());
 		EXPECT_EQ(0u, f.db->CallCount("GetAccount"));
 		EXPECT_EQ(0u, f.bus.Count("getAccountInfo"));
 		EXPECT_EQ(0u, f.client->CommandsMade());
@@ -426,8 +427,16 @@ TEST(EasClientCredentialsTest, AFailedReadIsAnAccountError)
 	f.bus.Call("readCredentials")->ReplyError(MojErrNotFound, "no such account");
 	f.Settle();
 	EXPECT_EQ(EasClient::State_Error, f.client->GetState());
-	EXPECT_EQ("Could not read account credentials", account->GetErrorText());
+	EXPECT_FALSE(f.client->GetAccount().get());
+	EXPECT_FALSE(f.client->TokenReadPending());
+	EXPECT_TRUE(f.AccountRows().empty());
 	EXPECT_EQ(0u, f.db->CallCount("GetAccount"));
+
+	// The request is over: a seed with a token starts the account.
+	f.client->SeedAccount(f.NewAccount("token-2"));
+	f.Settle();
+	EXPECT_EQ(1u, f.db->CallCount("GetAccount"));
+	EXPECT_EQ("token-2", f.client->GetAccount()->GetAccessToken());
 }
 
 TEST(EasClientCredentialsTest, ARequestThatCannotBeSentIsAnAccountError)
@@ -437,7 +446,9 @@ TEST(EasClientCredentialsTest, ARequestThatCannotBeSentIsAnAccountError)
 	f.client->FailNextSend();
 	f.client->SeedAccountWithCredentials(account);
 	EXPECT_EQ(EasClient::State_Error, f.client->GetState());
-	EXPECT_EQ("Could not request account credentials", account->GetErrorText());
+	EXPECT_FALSE(f.client->GetAccount().get());
+	EXPECT_FALSE(f.client->TokenReadPending());
+	EXPECT_TRUE(f.AccountRows().empty());
 	EXPECT_TRUE(f.bus.Calls().empty());
 }
 

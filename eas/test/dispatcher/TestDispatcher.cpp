@@ -148,6 +148,23 @@ MojRefCountedPtr<TestEasClient> DispatcherFixture::WarmClient(const std::string&
 	return client;
 }
 
+MojRefCountedPtr<TestEasClient> DispatcherFixture::PushingClient(const std::string& accountId)
+{
+	MojRefCountedPtr<TestEasClient> client = WarmClient(accountId);
+	client->GetAccount()->SetSyncFrequency(0);
+	EasFolder inbox;
+	inbox.SetServerId("5");
+	inbox.SetDisplayName("Inbox");
+	inbox.SetType(EasFolderType::DefaultInbox);
+	inbox.SetSyncKey("K1");
+	client->AddFolder(inbox);
+	client->StartPing();
+	Settle();
+	EXPECT_TRUE(client->PingActive());
+	EXPECT_EQ(1u, client->pings.size());
+	return client;
+}
+
 void DispatcherFixture::Settle()
 {
 	for (int i = 0; i < 1000; ++i) {

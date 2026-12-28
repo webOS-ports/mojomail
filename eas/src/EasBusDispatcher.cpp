@@ -194,6 +194,7 @@ EasBusDispatcher::EasBusDispatcher(MojLunaService& service,
                                    boost::shared_ptr<DatabaseInterface> dbInterface)
     : m_service(service)
     , m_dbInterface(dbInterface)
+    , m_reapSource(0)
     , m_log(s_log)
     , m_createAccountSlot(this, &EasBusDispatcher::CreateAccountResponse)
 {
@@ -203,6 +204,8 @@ EasBusDispatcher::EasBusDispatcher(MojLunaService& service,
 EasBusDispatcher::~EasBusDispatcher()
 {
     MojLogTrace(m_log);
+    // Normally close() has done this already.
+    ReleaseClients();
 }
 
 MojErr EasBusDispatcher::open()
@@ -222,14 +225,22 @@ MojErr EasBusDispatcher::close()
     MojLogTrace(m_log);
     MojLogInfo(m_log, "Closing EAS bus dispatcher");
 
-    // Drain the HTTP worker pool FIRST, before the clients (and their commands)
-    // are destroyed: a worker still inside curl_easy_perform() holds a ref to its
-    // command, which holds an EasClient& — tearing the clients down first would be
-    // a use-after-free if a transfer were still running.
+    // Stop the clients first: that ends the transfers that are out (a Ping is
+    // held by the server for minutes, and the pool below waits for its
+    // threads) and anything a client would start when one comes back.
+    typedef std::map<MojObject, MojRefCountedPtr<EasClient> >::iterator ClientIter;
+    for (ClientIter it = m_clients.begin(); it != m_clients.end(); ++it) {
+        it->second->Shutdown();
+    }
+
+    // Drain the HTTP worker pool before the clients (and their commands) are
+    // destroyed, so that no worker is inside curl_easy_perform() when they go.
+    // A completion a worker has posted still holds its command and its client
+    // (see Transfer in EasCommand.cpp), wherever the main loop gets to.
     EasNetworkCommand::ShutdownHttpTransfers();
 
     // Clean up all clients
-    m_clients.clear();
+    ReleaseClients();
 
     return MojErrNone;
 }
@@ -259,7 +270,70 @@ MojRefCountedPtr<EasClient> EasBusDispatcher::CreateClient(const MojObject& acco
 void EasBusDispatcher::RemoveClient(const MojObject& accountId)
 {
     MojLogTrace(m_log);
-    m_clients.erase(accountId);
+
+    std::map<MojObject, MojRefCountedPtr<EasClient> >::iterator it = m_clients.find(accountId);
+    if (it == m_clients.end()) {
+        return;
+    }
+    MojRefCountedPtr<EasClient> client = it->second;
+    m_clients.erase(it);
+
+    client->Shutdown();
+    if (client->HasActiveCommands()) {
+        // They refer to the client and have yet to come back. Erasing it from
+        // the map was all this function did, which freed the client under them.
+        m_retiredClients.push_back(client);
+    }
+    // Otherwise it goes when this reference does - or, with a purge of its
+    // account under way, when the last answer to that is in: a request holds
+    // the handler of the slot it is connected to.
+}
+
+void EasBusDispatcher::ReleaseClients()
+{
+    typedef std::map<MojObject, MojRefCountedPtr<EasClient> >::iterator ClientIter;
+    for (ClientIter it = m_clients.begin(); it != m_clients.end(); ++it) {
+        it->second->Shutdown();
+        it->second->DetachDispatcher();
+    }
+    for (size_t i = 0; i < m_retiredClients.size(); ++i) {
+        m_retiredClients[i]->DetachDispatcher();
+    }
+    m_clients.clear();
+    m_retiredClients.clear();
+    if (m_reapSource != 0) {
+        g_source_remove(m_reapSource);
+        m_reapSource = 0;
+    }
+}
+
+void EasBusDispatcher::ClientDrained(EasClient* client)
+{
+    // Called by the client from under its last command: not released here.
+    (void)client;
+    if (!m_retiredClients.empty() && m_reapSource == 0) {
+        m_reapSource = g_idle_add(&EasBusDispatcher::ReapCallback, this);
+    }
+}
+
+gboolean EasBusDispatcher::ReapCallback(gpointer data)
+{
+    EasBusDispatcher* self = static_cast<EasBusDispatcher*>(data);
+    self->m_reapSource = 0;
+    self->ReapRetiredClients();
+    return FALSE;
+}
+
+void EasBusDispatcher::ReapRetiredClients()
+{
+    std::vector<MojRefCountedPtr<EasClient> > still;
+    for (size_t i = 0; i < m_retiredClients.size(); ++i) {
+        if (m_retiredClients[i]->HasActiveCommands()) {
+            still.push_back(m_retiredClients[i]);
+        }
+    }
+    m_retiredClients.swap(still);
+    // `still` now holds the clients that are done, and lets go of them here.
 }
 
 MojErr EasBusDispatcher::AccountCreated(MojServiceMessage* msg, MojObject& payload)
@@ -471,6 +545,19 @@ MojErr EasBusDispatcher::CreateAccountResponse(MojObject& response, MojErr errCo
     if (response.get("result", accountObj)) {
         accountObj.get("_id", accountId);
     }
+    std::string idText;
+    if (!GetStr(accountObj, "_id", idText)) {
+        // No account id in the answer: there is no account to sync and none to
+        // tell the caller about. This used to be answered returnValue true with
+        // an accountId that was not there, so the caller took the account for
+        // made.
+        MojLogError(m_log, "CreateBridgeAccount: the Accounts service answered without an account id");
+        m_pendingServer.clear();
+        m_pendingUsername.clear();
+        m_pendingToken.clear();
+        msg->replyError(MojErrInternal, "createAccount returned no account id");
+        return MojErrNone;
+    }
     MojString idStr;
     accountId.stringValue(idStr);
     MojLogInfo(m_log, "CreateBridgeAccount: account created, _id=%s", idStr.data());
@@ -524,15 +611,17 @@ MojErr EasBusDispatcher::AccountDeleted(MojServiceMessage* msg, MojObject& paylo
         return MojErrNone;
     }
 
-    // Stop any push and delete this account's db8 data (mail, folders, account
-    // record). mojomail-eas owns those kinds, so this teardown must happen here —
-    // the Accounts service's own del is permission-denied. The client is left in
-    // m_clients until the async deletes finish (its slots own the requests); it
-    // holds no live data afterwards and is reaped on the next service restart, so
-    // it is not removed synchronously here (that would free the slots mid-delete).
+    // Delete this account's db8 data (mail, folders, account record).
+    // mojomail-eas owns those kinds, so this teardown must happen here — the
+    // Accounts service's own del is permission-denied. Then take the client out
+    // of service: push stops, what it has queued is failed, what it has on the
+    // wire is cancelled, and it is let go when its commands have come back and
+    // the deletes are answered (the requests hold it until then). It used to
+    // stay in m_clients, idle and ready to sync the deleted account for the
+    // next syncAccount, until the service restarted.
     MojRefCountedPtr<EasClient> client = GetOrCreateClient(accountId);
-    client->StopPing();
     client->PurgeAccountData();
+    RemoveClient(accountId);
 
     MojObject reply;
     reply.putBool("returnValue", true);
@@ -610,11 +699,26 @@ MojErr EasBusDispatcher::AccountEnabled(MojServiceMessage* msg, MojObject& paylo
         return MojErrNone;
     }
 
-    bool enabled = true;
-    payload.get("enabled", enabled);
-
+    // The Accounts service calls this for the account as a whole: the payload
+    // names no capability (the template points MAIL, CALENDAR and CONTACTS at
+    // this one method), so there is nothing here to tell them apart by.
+    // Disabled: no push and no sync, and what is running is stopped, until it
+    // is enabled again; a client that is made for this is made disabled, so
+    // that a syncAccount that follows starts nothing either. Enabled: a client
+    // that was disabled syncs and, in push mode, pushes again; so does one
+    // that was doing nothing, and one that is at work is left to it (see
+    // EasClient::Enable()). The state is this process's: it is not stored.
+    // Without a true or false there is nothing to do; the call is answered as
+    // it always was.
     MojRefCountedPtr<EasClient> client = GetOrCreateClient(accountId);
-    // TODO: Enable/disable client
+    MojObject enabled;
+    if (payload.get("enabled", enabled) && enabled.type() == MojObject::TypeBool) {
+        if (enabled.boolValue()) {
+            client->Enable();
+        } else {
+            client->Disable();
+        }
+    }
 
     MojObject reply;
     reply.putBool("returnValue", true);

@@ -238,6 +238,8 @@ public:
 	bool realRetryTimer;
 	using EasClient::PingRetryDue;
 	bool SyncWhenReady() const { return m_syncAfterFolderSync; }
+	// SeedAccountWithCredentials() is waiting for the Accounts service.
+	bool TokenReadPending() const { return m_credentialsAccount.get() != NULL; }
 	std::string FolderSyncKey() const { return m_folderSyncKey; }
 	std::string StateName() { return GetStateName(GetState()); }
 

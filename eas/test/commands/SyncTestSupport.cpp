@@ -441,6 +441,13 @@ void TestSyncCommand::ReplyTransportError()
 	HandleHttpError(7, "Couldn't connect to server");
 }
 
+void TestSyncCommand::ReplyAborted()
+{
+	ASSERT_TRUE(IsTransferAborted()) << "nothing cancelled the transfer";
+	Answering();
+	OnTransferComplete(CURLE_ABORTED_BY_CALLBACK, 0);
+}
+
 void TestSyncCommand::Failure(MailError::ErrorCode error, const std::string& message)
 {
 	++m_failures;
