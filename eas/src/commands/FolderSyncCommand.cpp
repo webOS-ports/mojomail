@@ -151,6 +151,7 @@ FolderSyncCommand::FolderSyncCommand(EasClient& client)
     , m_status(0)
     , m_deferNotify(false)
     , m_existingFolderIdsResolved(false)
+    , m_retriedInvalidKey(false)
     , m_saveFoldersSlot(this, &FolderSyncCommand::SaveFoldersResponse)
     , m_deleteFoldersSlot(this, &FolderSyncCommand::DeleteFoldersResponse)
     , m_getFoldersSlot(this, &FolderSyncCommand::GetFoldersResponse)
@@ -231,11 +232,21 @@ void FolderSyncCommand::ProcessResponse(WbxmlParser& parser)
     if (m_status == 1) {
         // Success
         SaveFoldersToDatabase();
-    } else if (m_status == 9) {
-        // Invalid sync key - reset and try again
-        MojLogWarning(s_log, "FolderSync invalid sync key, resetting to 0");
+    } else if (m_status == 9 && !m_retriedInvalidKey) {
+        // Invalid sync key: ask for the whole list again, from key 0, once. (The
+        // key was reset here before and nothing was sent, so the command never
+        // ended: it kept its slot in the CommandManager and the client waited
+        // in FolderSyncing for good.) A server that refuses key 0 as well fails
+        // the command below; the retry is not repeated.
+        MojLogWarning(s_log, "FolderSync invalid sync key, starting again from 0");
+        m_retriedInvalidKey = true;
         m_syncKey = "0";
-        // ResetSyncKey();
+        m_status = 0;
+        m_addedFolders.clear();
+        m_updatedFolders.clear();
+        m_deletedFolders.clear();
+        GetClient().FolderSyncKeyInvalid();
+        Run();
     } else {
         // Error
         MojLogError(s_log, "FolderSync failed with status %d", m_status);

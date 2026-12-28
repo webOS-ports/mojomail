@@ -135,7 +135,8 @@ public:
     void PurgeAccountData();
 
     // Repopulate the in-memory folder working set from db8 (cold client after a
-    // restart), then sync. See m_syncAfterFolderSync / the cold-client path.
+    // restart), then run the syncs that waited for it (RunDeferredSyncs()). See
+    // m_syncAfterFolderSync / the cold-client path.
     void LoadFoldersFromDatabase();
 
     // Folder working-set lookups (populated by FolderSync; see m_folders). Used by
@@ -174,6 +175,9 @@ public:
     void FolderSyncSuccess(const std::string& syncKey,
                            const std::vector<class EasFolder>& folders);
     void FolderSyncRequired();
+    // The server refused the folder list's sync key: forget it, so that the
+    // FolderSync that follows asks for the whole list again.
+    void FolderSyncKeyInvalid();
     void SyncComplete(const std::string& folderId,
                       const std::string& newSyncKey,
                       const std::vector<MojObject>& adds,
@@ -191,6 +195,10 @@ protected:
     void RunProvisionCommand();
     void RunFolderSyncCommand();
     void QueueSyncCommands();
+    // Run what SyncAccount()/SyncFolder() were asked for before the client was
+    // ready (m_syncAfterFolderSync, m_foldersToSync). Called once it is idle
+    // with its folders in memory.
+    void RunDeferredSyncs();
     void QueuePingCommand();
     void CancelPingCommand();
 
@@ -237,7 +245,8 @@ protected:
     // accountId), then deletes the folders and the account record.
     MojErr PurgeFoldersResponse(MojObject& response, MojErr errCode);
 
-    // Response for LoadFoldersFromDatabase(): rebuild m_folders, then sync.
+    // Response for LoadFoldersFromDatabase(): rebuild m_folders, then run what
+    // waited for them.
     MojErr LoadFoldersResponse(MojObject& response, MojErr errCode);
 
     static MojLogger s_log;
@@ -286,6 +295,20 @@ protected:
     // external syncAccount call. SyncAccount() sets it too when it is called
     // before the client is ready (see there), so that request is not lost.
     bool            m_syncAfterFolderSync;
+
+    // The same for SyncFolder(): the folders (as the caller named them, db8 _id
+    // or server id) it was asked to sync before the client had its folders, and
+    // whether each is to start over. Run by RunDeferredSyncs().
+    struct DeferredFolderSync {
+        MojObject   folderId;
+        bool        reset;
+    };
+    std::vector<DeferredFolderSync> m_foldersToSync;
+
+    // Whether m_folders has been filled, from db8 or by a FolderSync, since this
+    // client was made. Until then an empty m_folders means "not read yet", not
+    // "the account has no folders".
+    bool            m_foldersLoaded;
 
     // Account-save serialization. OptionsSuccess/ProvisionSuccess/FolderSyncSuccess
     // can each call SaveAccountToDatabase() before the first save's response has

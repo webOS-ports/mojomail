@@ -301,12 +301,27 @@ TEST(EasClientSeedTest, FoldersAskedForTwiceAreLoadedOnce)
 	ClientFixture f;
 	f.MakeIdle(std::vector<ServerFolder>(), 15);
 	f.StoreFolder("5", "Inbox", EasFolderType::DefaultInbox, "K4");
-	f.client->LoadFoldersFromDatabase();
-	f.client->LoadFoldersFromDatabase();
+	// Each sync of a client that has not read its folders asks for them.
+	f.client->SyncAccount();
+	f.client->SyncAccount();
+	EXPECT_EQ(2u, f.db->CallCount("GetFolders"));
 	EXPECT_EQ(0u, f.db->DoubleConnects());
 	f.Settle();
 	EXPECT_EQ(1u, f.client->Folders().size());
 	EXPECT_EQ(1u, f.client->syncs.size());
+}
+
+// Reading the folders syncs nothing by itself: that is for whoever asked.
+TEST(EasClientSeedTest, ReadingTheFoldersAloneSyncsNothing)
+{
+	ClientFixture f;
+	f.MakeIdle(std::vector<ServerFolder>(), 15);
+	f.StoreFolder("5", "Inbox", EasFolderType::DefaultInbox, "K4");
+	f.client->LoadFoldersFromDatabase();
+	f.Settle();
+	EXPECT_EQ(1u, f.client->Folders().size());
+	EXPECT_EQ(0u, f.client->syncs.size());
+	EXPECT_EQ(EasClient::State_Idle, f.client->GetState());
 }
 
 // A command queued for a cold client has sent it for its account; the seed

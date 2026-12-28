@@ -89,6 +89,7 @@ EasClient::EasClient(MojLunaService* service,
     , m_pingActive(false)
     , m_pingHeartbeat(540)  // Default 9 minutes
     , m_syncAfterFolderSync(false)
+    , m_foldersLoaded(false)
     , m_saveInFlight(false)
     , m_saveAgain(false)
     , m_saveSlot2(false)
@@ -273,6 +274,28 @@ void EasClient::CommandComplete(Command* command)
     // Remove from command manager
     m_commandManager->CommandComplete(command);
 
+    // A step of the handshake moves the state on before it completes
+    // (OptionsSuccess() and so on). One that completes with the state where it
+    // was has failed. The client used to stay in that state, which only waits:
+    // nothing ran the step again until a new seed, so a single unreachable
+    // server at the wrong moment stopped the account until the token was next
+    // refreshed. Go back to needing the step instead. It is not sent again from
+    // here - that would hammer a server that keeps refusing - but by the next
+    // request that calls CheckQueue(): a syncAccount, a syncFolder, a command.
+    const std::string name = command->Describe();
+    if (m_state == State_GettingOptions && name == "Options") {
+        SetState(State_NeedsOptions);
+        return;
+    }
+    if (m_state == State_Provisioning && name == "Provision") {
+        SetState(State_NeedsProvision);
+        return;
+    }
+    if (m_state == State_FolderSyncing && name == "FolderSync") {
+        SetState(State_NeedsFolderSync);
+        return;
+    }
+
     // Once every queued sync has finished (state machine ran through
     // QueueSyncCommands()'s whole folder list), go idle and start pushing —
     // nothing else currently observes the queue draining to make this
@@ -295,6 +318,14 @@ void EasClient::SyncAccount()
     MojLogInfo(m_log, "SyncAccount requested for %s", m_accountIdString.c_str());
 
     if (m_state == State_Idle) {
+        if (m_folders.empty() && !m_foldersLoaded && m_dbInterface) {
+            // Idle, but the folders were never read: the client was made by
+            // another request (a sendMail, a searchGal), which needs none. Read
+            // them, then sync; with no folders there is nothing to sync.
+            m_syncAfterFolderSync = true;
+            LoadFoldersFromDatabase();
+            return;
+        }
         m_syncAfterFolderSync = false;
         SetState(State_Syncing);
         QueueSyncCommands();
@@ -358,7 +389,93 @@ void EasClient::SyncFolder(const MojObject& folderId, bool reset)
             return;
         }
     }
-    MojLogWarning(m_log, "SyncFolder: folder %s not found", folderIdStr.data());
+
+    // Not there. If that is because the client has no folders yet - it is still
+    // loading its account or in the handshake, or was made by a request that
+    // needs none - remember the request and get them, as SyncAccount() does.
+    // It used to be dropped, so after a restart of the service a syncFolder did
+    // nothing until something else had synced the account.
+    bool notReady = false;
+    switch (m_state) {
+        case State_NeedsAccountInfo:
+        case State_GettingAccount:
+        case State_NeedsOptions:
+        case State_GettingOptions:
+        case State_NeedsProvision:
+        case State_Provisioning:
+        case State_NeedsFolderSync:
+        case State_FolderSyncing:
+            notReady = true;
+            break;
+        case State_Idle:
+            notReady = m_folders.empty() && !m_foldersLoaded && m_dbInterface;
+            break;
+        default:
+            break;
+    }
+    if (!notReady) {
+        MojLogWarning(m_log, "SyncFolder: folder %s not found", folderIdStr.data());
+        return;
+    }
+
+    bool known = false;
+    for (size_t i = 0; i < m_foldersToSync.size(); ++i) {
+        if (m_foldersToSync[i].folderId == folderId) {
+            m_foldersToSync[i].reset = m_foldersToSync[i].reset || reset;
+            known = true;
+            break;
+        }
+    }
+    if (!known) {
+        DeferredFolderSync deferred;
+        deferred.folderId = folderId;
+        deferred.reset = reset;
+        m_foldersToSync.push_back(deferred);
+    }
+    MojLogInfo(m_log, "SyncFolder: %s is synced once the account is ready", folderIdStr.data());
+    if (m_state == State_Idle) {
+        LoadFoldersFromDatabase();
+    } else {
+        CheckQueue();
+    }
+}
+
+void EasClient::RunDeferredSyncs()
+{
+    MojLogTrace(m_log);
+
+    std::vector<DeferredFolderSync> folders;
+    folders.swap(m_foldersToSync);
+    const bool all = m_syncAfterFolderSync;
+    m_syncAfterFolderSync = false;
+
+    if (all) {
+        // The whole account is synced, which takes these folders with it. Two
+        // Syncs of one folder at a time would each make the other's key
+        // invalid, so only what "reset" asks for is carried over.
+        for (size_t i = 0; i < folders.size(); ++i) {
+            if (!folders[i].reset) {
+                continue;
+            }
+            MojString idStr;
+            folders[i].folderId.stringValue(idStr);
+            for (size_t j = 0; j < m_folders.size(); ++j) {
+                if (m_folders[j].GetId() == folders[i].folderId ||
+                    m_folders[j].GetServerId() == idStr.data()) {
+                    m_folders[j].SetSyncKey("0");
+                }
+            }
+        }
+        SyncAccount();
+        return;
+    }
+
+    for (size_t i = 0; i < folders.size(); ++i) {
+        SyncFolder(folders[i].folderId, folders[i].reset);
+    }
+    if (folders.empty()) {
+        CheckQueue();
+    }
 }
 
 bool EasClient::GetFolderServerId(const MojObject& folderId, std::string& serverIdOut) const
@@ -554,8 +671,9 @@ void EasClient::LoadFoldersFromDatabase()
         MojLogError(m_log, "LoadFoldersFromDatabase failed to issue request: %d", (int)err);
         // Fall back to a sync anyway; QueueSyncCommands() will no-op on an empty
         // folder set rather than wedging the client.
+        m_foldersLoaded = true;
         if (m_state == State_Idle) {
-            SyncAccount();
+            RunDeferredSyncs();
         }
     }
 }
@@ -604,10 +722,12 @@ MojErr EasClient::LoadFoldersResponse(MojObject& response, MojErr errCode)
                    m_folders.size(), m_accountIdString.c_str());
     }
 
-    // Folder working set is now populated — pull mail (and, in push mode, start
-    // DirectPush via CommandComplete once the sync queue drains).
+    // Folder working set is now populated (or the account has none, or they
+    // could not be read: either way it is not asked for again) — run what was
+    // waiting for it: the sync of the account, or of single folders.
+    m_foldersLoaded = true;
     if (m_state == State_Idle) {
-        SyncAccount();
+        RunDeferredSyncs();
     }
     return MojErrNone;
 }
@@ -685,6 +805,7 @@ MojErr EasClient::GetAccountResponse(MojObject& response, MojErr errCode)
                 // to monitor"). Reload the folders from db8 — an incremental
                 // FolderSync would return only changes (not the full list) and a
                 // full one would duplicate rows — then sync + push.
+                m_syncAfterFolderSync = true;
                 LoadFoldersFromDatabase();
             } else if (m_state == State_Idle) {
                 // Warm client: folders already in memory (same process just got a
@@ -720,15 +841,15 @@ MojErr EasClient::GetAccountResponse(MojObject& response, MojErr errCode)
     account->FromDatabase(accountObj);
     SetAccount(account);
 
-    if (m_syncAfterFolderSync && m_state == State_Idle) {
-        // A syncAccount came in while the account was being loaded (see
-        // SyncAccount()) and the stored account needs no handshake. As after a
-        // seed: a client that has no folders yet reads them first, then syncs.
-        m_syncAfterFolderSync = false;
+    if ((m_syncAfterFolderSync || !m_foldersToSync.empty()) && m_state == State_Idle) {
+        // A syncAccount or syncFolder came in while the account was being
+        // loaded (see SyncAccount()) and the stored account needs no handshake.
+        // As after a seed: a client that has no folders yet reads them first,
+        // then syncs.
         if (m_folders.empty()) {
             LoadFoldersFromDatabase();
         } else {
-            SyncAccount();
+            RunDeferredSyncs();
         }
     }
 
@@ -1245,16 +1366,23 @@ void EasClient::FolderSyncSuccess(const std::string& syncKey,
     }
 
     // Move to idle
+    m_foldersLoaded = true;
     SetState(State_Idle);
 
-    if (m_syncAfterFolderSync) {
-        // A seed/refresh asked for a sync once the folder list was in hand (first
-        // login, or a cold client that just repopulated m_folders). Pull mail now;
-        // CommandComplete() then starts DirectPush when the account is in push mode.
-        m_syncAfterFolderSync = false;
-        SyncAccount();
-    } else {
-        CheckQueue();
+    // A seed/refresh, a syncAccount or a syncFolder asked for a sync once the
+    // folder list was in hand (first login, or a cold client that just
+    // repopulated m_folders). Pull mail now; CommandComplete() then starts
+    // DirectPush when the account is in push mode. Otherwise run what is queued.
+    RunDeferredSyncs();
+}
+
+void EasClient::FolderSyncKeyInvalid()
+{
+    MojLogWarning(m_log, "FolderSync key refused by the server, starting from 0");
+
+    m_folderSyncKey = "0";
+    if (m_account) {
+        m_account->SetFolderSyncKey(m_folderSyncKey);
     }
 }
 

@@ -336,7 +336,7 @@ TEST(EasClientStateTest, AnAccountWithoutARecordStartsBlankAndStopsAtOptions)
 	f.Settle();
 	ASSERT_TRUE(f.client->HasAccount());
 	EXPECT_EQ("account-1", IdStr(f.client->GetAccount()->GetAccountId()));
-	EXPECT_EQ(EasClient::State_GettingOptions, f.client->GetState());
+	EXPECT_EQ(EasClient::State_NeedsOptions, f.client->GetState());
 	ASSERT_EQ(1u, f.client->options.size());
 	EXPECT_EQ(0u, f.client->options[0]->Sent());
 	EXPECT_EQ(1, f.client->options[0]->Failures().count);
@@ -356,8 +356,9 @@ void SeedToOptions(ClientFixture& f)
 	ASSERT_TRUE(f.client->options[0]->Waiting());
 }
 
-// What every failed step of the handshake leaves: the state it failed in,
-// nothing running, nothing queued, and no later step begun.
+// What every failed step of the handshake leaves: the client needs that step
+// again, with nothing running, nothing queued, no later step begun - and the
+// step not sent again by itself, however long the main loop runs.
 void ExpectStoppedIn(ClientFixture& f, EasClient::State state)
 {
 	f.Settle();
@@ -366,6 +367,9 @@ void ExpectStoppedIn(ClientFixture& f, EasClient::State state)
 	EXPECT_EQ(0, f.client->Pending());
 	EXPECT_EQ(0u, f.client->syncs.size());
 	EXPECT_EQ(0u, f.client->pings.size());
+	EXPECT_EQ(1u, f.client->options.size());
+	EXPECT_LE(f.client->provisions.size(), 1u);
+	EXPECT_LE(f.client->folderSyncs.size(), 1u);
 }
 
 } // namespace
@@ -375,7 +379,7 @@ TEST(EasClientStateTest, RejectedCredentialsStopTheHandshakeAtOptions)
 	ClientFixture f;
 	SeedToOptions(f);
 	f.client->options[0]->Reply(401, std::vector<std::string>());
-	ExpectStoppedIn(f, EasClient::State_GettingOptions);
+	ExpectStoppedIn(f, EasClient::State_NeedsOptions);
 	EXPECT_EQ(MailError::BAD_USERNAME_OR_PASSWORD, f.client->options[0]->Failures().code);
 	EXPECT_EQ("", f.client->GetProtocolVersion());
 	EXPECT_EQ(0u, f.client->provisions.size());
@@ -388,7 +392,7 @@ TEST(EasClientStateTest, AnUnreachableServerStopsTheHandshakeAtOptions)
 	ClientFixture f;
 	SeedToOptions(f);
 	f.client->options[0]->ReplyTransportError();
-	ExpectStoppedIn(f, EasClient::State_GettingOptions);
+	ExpectStoppedIn(f, EasClient::State_NeedsOptions);
 	EXPECT_EQ(1, f.client->options[0]->Failures().count);
 	EXPECT_EQ(0u, f.client->provisions.size());
 }
@@ -398,14 +402,14 @@ TEST(EasClientStateTest, AServerThatNamesNoVersionStopsTheHandshakeAtOptions)
 	ClientFixture f;
 	SeedToOptions(f);
 	f.client->options[0]->Reply(200, std::vector<std::string>(1, "Server: something else"));
-	ExpectStoppedIn(f, EasClient::State_GettingOptions);
+	ExpectStoppedIn(f, EasClient::State_NeedsOptions);
 	EXPECT_EQ("Server did not return protocol versions", f.client->options[0]->Failures().text);
 	EXPECT_EQ("", f.client->GetProtocolVersion());
 
 	f.client = f.NewClient();
 	SeedToOptions(f);
 	f.client->options[0]->Reply(503, std::vector<std::string>());
-	ExpectStoppedIn(f, EasClient::State_GettingOptions);
+	ExpectStoppedIn(f, EasClient::State_NeedsOptions);
 	EXPECT_EQ("OPTIONS failed with HTTP 503", f.client->options[0]->Failures().text);
 }
 
@@ -427,7 +431,7 @@ TEST(EasClientStateTest, AFailedProvisionStopsTheHandshakeThere)
 		f.AnswerOptions();
 		ASSERT_EQ(1u, f.client->provisions.size());
 		f.client->provisions[0]->Reply(cases[i].http, cases[i].body);
-		ExpectStoppedIn(f, EasClient::State_Provisioning);
+		ExpectStoppedIn(f, EasClient::State_NeedsProvision);
 		EXPECT_EQ(cases[i].text, f.client->provisions[0]->Failures().text);
 		EXPECT_EQ("", f.client->GetPolicyKey());
 		EXPECT_EQ("", StrOf(f.AccountRow(), "policyKey"));
@@ -445,7 +449,7 @@ TEST(EasClientStateTest, AnAcknowledgementWithoutAKeyStopsTheHandshakeAtProvisio
 	f.Settle();
 	// The second answer, to the acknowledgement, carries the key that counts.
 	f.client->provisions[0]->ReplyTransportError();
-	ExpectStoppedIn(f, EasClient::State_Provisioning);
+	ExpectStoppedIn(f, EasClient::State_NeedsProvision);
 	EXPECT_EQ("", f.client->GetPolicyKey());
 	EXPECT_EQ(0u, f.client->folderSyncs.size());
 }
@@ -468,7 +472,7 @@ TEST(EasClientStateTest, AFailedFolderSyncStopsTheHandshakeThere)
 		f.AnswerProvision();
 		ASSERT_EQ(1u, f.client->folderSyncs.size());
 		f.client->folderSyncs[0]->Reply(cases[i].http, cases[i].body);
-		ExpectStoppedIn(f, EasClient::State_FolderSyncing);
+		ExpectStoppedIn(f, EasClient::State_NeedsFolderSync);
 		EXPECT_EQ(cases[i].text, f.client->folderSyncs[0]->Failures().text);
 		EXPECT_TRUE(f.client->Folders().empty());
 		EXPECT_TRUE(f.db->Rows(kFolderKind).empty());
@@ -486,7 +490,7 @@ TEST(EasClientStateTest, ASeedRestartsAStoppedHandshake)
 	f.AnswerOptions();
 	ASSERT_EQ(1u, f.client->provisions.size());
 	f.client->provisions[0]->ReplyHttp(500);
-	ExpectStoppedIn(f, EasClient::State_Provisioning);
+	ExpectStoppedIn(f, EasClient::State_NeedsProvision);
 
 	f.client->SeedAccount(f.NewAccount("token-2"));
 	f.Settle();
@@ -499,6 +503,170 @@ TEST(EasClientStateTest, ASeedRestartsAStoppedHandshake)
 	f.AnswerFolderSync(InboxOnly());
 	EXPECT_EQ(EasClient::State_Syncing, f.client->GetState());
 	EXPECT_EQ(1u, f.AccountRows().size());
+}
+
+// A handshake that stopped is also taken up again by the next request for
+// the account, from the step that failed. It used to wait for a seed: the
+// state stayed "getting options" (or provisioning, or syncing folders) with
+// nothing on the wire, and a syncAccount in that state only waits.
+TEST(EasClientStateTest, TheNextSyncAccountRetriesAFailedOptions)
+{
+	ClientFixture f;
+	SeedToOptions(f);
+	f.client->options[0]->ReplyTransportError();
+	ExpectStoppedIn(f, EasClient::State_NeedsOptions);
+
+	f.client->SyncAccount();
+	f.Settle();
+	ASSERT_EQ(2u, f.client->options.size());
+	EXPECT_TRUE(f.client->options[1]->Waiting());
+	f.AnswerOptions();
+	f.AnswerProvision();
+	f.AnswerFolderSync(InboxOnly());
+	EXPECT_EQ(EasClient::State_Syncing, f.client->GetState());
+	EXPECT_EQ(1u, f.client->syncs.size());
+}
+
+TEST(EasClientStateTest, TheNextSyncAccountRetriesAFailedProvision)
+{
+	ClientFixture f;
+	SeedToOptions(f);
+	f.AnswerOptions();
+	ASSERT_EQ(1u, f.client->provisions.size());
+	f.client->provisions[0]->ReplyHttp(500);
+	ExpectStoppedIn(f, EasClient::State_NeedsProvision);
+
+	f.client->SyncAccount();
+	f.Settle();
+	EXPECT_EQ(1u, f.client->options.size());
+	ASSERT_EQ(2u, f.client->provisions.size());
+	f.AnswerProvision();
+	f.AnswerFolderSync(InboxOnly());
+	EXPECT_EQ("policy-9", f.client->GetPolicyKey());
+	EXPECT_EQ(1u, f.client->syncs.size());
+}
+
+TEST(EasClientStateTest, TheNextSyncFolderRetriesAFailedFolderSync)
+{
+	ClientFixture f;
+	SeedToOptions(f);
+	f.AnswerOptions();
+	f.AnswerProvision();
+	ASSERT_EQ(1u, f.client->folderSyncs.size());
+	f.client->folderSyncs[0]->ReplyHttp(500);
+	ExpectStoppedIn(f, EasClient::State_NeedsFolderSync);
+
+	f.client->SyncFolder(StrObj("5"));
+	f.Settle();
+	EXPECT_EQ(1u, f.client->provisions.size());
+	ASSERT_EQ(2u, f.client->folderSyncs.size());
+	EXPECT_TRUE(f.client->folderSyncs[1]->Waiting());
+	f.AnswerFolderSync(InboxOnly());
+	// The sync the seed asked for, which takes the folder with it.
+	EXPECT_EQ(EasClient::State_Syncing, f.client->GetState());
+	EXPECT_EQ(1u, f.client->syncs.size());
+}
+
+// Any command does: its CheckQueue() is what sends the step again.
+TEST(EasClientStateTest, ACommandQueuedAfterAFailedStepRetriesIt)
+{
+	ClientFixture f;
+	SeedToOptions(f);
+	f.client->options[0]->Reply(503, std::vector<std::string>());
+	ExpectStoppedIn(f, EasClient::State_NeedsOptions);
+
+	f.client->CheckQueue();
+	f.Settle();
+	EXPECT_EQ(EasClient::State_GettingOptions, f.client->GetState());
+	EXPECT_EQ(2u, f.client->options.size());
+}
+
+// A step that succeeds completes too; that is not a failure.
+TEST(EasClientStateTest, ACompletedStepOfAnotherKindDoesNotStepBack)
+{
+	ClientFixture f;
+	SeedToOptions(f);
+	f.AnswerOptions();
+	// OPTIONS has completed, with the state at Provisioning.
+	EXPECT_EQ(EasClient::State_Provisioning, f.client->GetState());
+	EXPECT_EQ(1u, f.client->provisions.size());
+	EXPECT_TRUE(f.client->provisions[0]->Waiting());
+}
+
+// --- FolderSync status 9: the server refuses the list's sync key ---
+
+// The command asks again from key 0, once, and the list it gets is taken.
+TEST(EasClientStateTest, ARefusedFolderSyncKeyIsRetriedFromZero)
+{
+	ClientFixture f;
+	f.client->SetAccount(f.NewAccount());
+	f.client->GetAccount()->SetProtocolVersion("16.1");
+	f.client->GetAccount()->SetPolicyKey("policy-9");
+	f.client->GetAccount()->SetFolderSyncKey("F-stale");
+	f.client->SetState(EasClient::State_NeedsFolderSync);
+	f.client->CheckQueue();
+	f.Settle();
+	ASSERT_EQ(1u, f.client->folderSyncs.size());
+	MojRefCountedPtr<TestFolderSyncCommand> folderSync = f.client->folderSyncs[0];
+	EXPECT_EQ("F-stale", folderSync->Request().Text(EasTagCode::FolderHierarchy_SyncKey));
+
+	folderSync->Reply(FolderSyncReply(9, "", std::vector<ServerFolder>()));
+	f.Settle();
+	EXPECT_FALSE(folderSync->Failed());
+	ASSERT_EQ(2u, folderSync->Sent());
+	EXPECT_EQ("0", folderSync->Request().Text(EasTagCode::FolderHierarchy_SyncKey));
+	EXPECT_EQ(EasClient::State_FolderSyncing, f.client->GetState());
+	EXPECT_EQ(1, f.client->Active());
+	// The stale key is forgotten at once, not only when the answer is in.
+	EXPECT_EQ("0", f.client->FolderSyncKey());
+	EXPECT_EQ("0", f.client->GetAccount()->GetFolderSyncKey());
+
+	folderSync->Reply(FolderSyncReply(1, "F1", InboxOnly()));
+	f.Settle();
+	EXPECT_EQ(EasClient::State_Idle, f.client->GetState());
+	EXPECT_EQ("F1", f.client->FolderSyncKey());
+	EXPECT_EQ(1u, f.client->Folders().size());
+	EXPECT_EQ(0, f.client->Active());
+	EXPECT_EQ(1u, f.client->folderSyncs.size());
+}
+
+// A server that refuses key 0 too is not asked a third time: the command
+// fails and ends, and the client needs the FolderSync again.
+TEST(EasClientStateTest, ASecondRefusedFolderSyncKeyFailsTheCommand)
+{
+	ClientFixture f;
+	SeedToOptions(f);
+	f.AnswerOptions();
+	f.AnswerProvision();
+	ASSERT_EQ(1u, f.client->folderSyncs.size());
+	MojRefCountedPtr<TestFolderSyncCommand> folderSync = f.client->folderSyncs[0];
+	folderSync->Reply(FolderSyncReply(9, "", std::vector<ServerFolder>()));
+	f.Settle();
+	ASSERT_EQ(2u, folderSync->Sent());
+	EXPECT_FALSE(folderSync->Failed());
+
+	folderSync->Reply(FolderSyncReply(9, "", std::vector<ServerFolder>()));
+	ExpectStoppedIn(f, EasClient::State_NeedsFolderSync);
+	EXPECT_EQ(2u, folderSync->Sent());
+	EXPECT_EQ(1, folderSync->Failures().count);
+	EXPECT_EQ("FolderSync failed", folderSync->Failures().text);
+}
+
+// The folders of the refused answer are not kept for the second one.
+TEST(EasClientStateTest, ARefusedFolderSyncAnswerLeavesNoFoldersBehind)
+{
+	ClientFixture f;
+	SeedToOptions(f);
+	f.AnswerOptions();
+	f.AnswerProvision();
+	ASSERT_EQ(1u, f.client->folderSyncs.size());
+	std::vector<ServerFolder> stale(1, ServerFolder("99", "Stale", EasFolderType::UserMail));
+	f.client->folderSyncs[0]->Reply(FolderSyncReply(9, "", stale));
+	f.Settle();
+	f.AnswerFolderSync(InboxOnly());
+	ASSERT_EQ(1u, f.client->Folders().size());
+	EXPECT_EQ("5", f.client->Folders()[0].GetServerId());
+	EXPECT_EQ(1u, f.db->Rows(kFolderKind).size());
 }
 
 // ---------------------------------------------------------------------------
@@ -906,17 +1074,173 @@ TEST(EasClientSyncTest, SyncFolderWithResetStartsTheFolderOver)
 	EXPECT_EQ("0", f.client->syncs[0]->Request(0).syncKey);
 }
 
-// SyncFolder for a client that has not loaded its folders finds none.
-TEST(EasClientSyncTest, SyncFolderOnAColdClientIsDropped)
+// --- a syncFolder that comes before the client is ready ---
+
+// After a restart of the service a syncFolder can be the first request for
+// its account. It loads the account and the folders and syncs that folder,
+// and only that one; it used to find no folders and be dropped.
+TEST(EasClientSyncTest, SyncFolderOnAColdClientLoadsTheAccountThenSyncsThatFolder)
 {
 	ClientFixture f;
-	f.StoreAccount("16.1", "policy-9", "F7");
-	f.StoreFolder("5", "Inbox", EasFolderType::DefaultInbox);
+	f.StoreAccount("16.1", "policy-9", "F7", 15);
+	f.StoreFolder("5", "Inbox", EasFolderType::DefaultInbox, "K4");
+	f.StoreFolder("8", "Calendar", EasFolderType::DefaultCalendar, "K6");
+
+	f.client->SyncFolder(StrObj("8"));
+	EXPECT_EQ(EasClient::State_GettingAccount, f.client->GetState());
+	f.Settle();
+	EXPECT_EQ(1u, f.db->CallCount("GetAccount"));
+	EXPECT_EQ(1u, f.db->CallCount("GetFolders"));
+	ASSERT_EQ(1u, f.client->syncs.size());
+	EXPECT_EQ("8", f.client->syncs[0]->LastRequest().collectionId);
+	EXPECT_EQ("K6", f.client->syncs[0]->LastRequest().syncKey);
+	EXPECT_EQ(2u, f.client->Folders().size());
+	// Not a sync of the account.
+	EXPECT_EQ(EasClient::State_Idle, f.client->GetState());
+}
+
+// By its db8 _id too, and "reset" is remembered with it.
+TEST(EasClientSyncTest, ARememberedSyncFolderKeepsItsResetFlag)
+{
+	ClientFixture f;
+	f.StoreAccount("16.1", "policy-9", "F7", 15);
+	const MojObject inboxId = f.StoreFolder("5", "Inbox", EasFolderType::DefaultInbox, "K4");
+
+	f.client->SyncFolder(inboxId, true);
+	f.Settle();
+	ASSERT_EQ(1u, f.client->syncs.size());
+	EXPECT_EQ("5", f.client->syncs[0]->Request(0).collectionId);
+	EXPECT_EQ("0", f.client->syncs[0]->Request(0).syncKey);
+}
+
+// Asked for twice before the client is ready, a folder is synced once; and
+// a reset in either request counts.
+TEST(EasClientSyncTest, RepeatedSyncFolderOnAColdClientSyncsOnce)
+{
+	ClientFixture f;
+	f.StoreAccount("16.1", "policy-9", "F7", 15);
+	f.StoreFolder("5", "Inbox", EasFolderType::DefaultInbox, "K4");
+	f.StoreFolder("8", "Calendar", EasFolderType::DefaultCalendar, "K6");
+
+	f.client->SyncFolder(StrObj("5"));
+	f.client->SyncFolder(StrObj("5"), true);
+	f.client->SyncFolder(StrObj("8"));
+	EXPECT_EQ(0u, f.db->DoubleConnects());
+	f.Settle();
+	ASSERT_EQ(2u, f.client->syncs.size());
+	EXPECT_EQ("5", f.client->syncs[0]->Request(0).collectionId);
+	EXPECT_EQ("0", f.client->syncs[0]->Request(0).syncKey);
+	EXPECT_EQ("8", f.client->syncs[1]->Request(0).collectionId);
+	EXPECT_EQ("K6", f.client->syncs[1]->Request(0).syncKey);
+}
+
+// With a syncAccount asked for as well the account is synced, once: the
+// folder is not synced a second time next to it, but its reset is kept.
+TEST(EasClientSyncTest, ARememberedSyncFolderIsPartOfARememberedSyncAccount)
+{
+	ClientFixture f;
+	f.StoreAccount("16.1", "policy-9", "F7", 15);
+	f.StoreFolder("5", "Inbox", EasFolderType::DefaultInbox, "K4");
+	f.StoreFolder("8", "Calendar", EasFolderType::DefaultCalendar, "K6");
+
+	f.client->SyncFolder(StrObj("8"), true);
+	f.client->SyncFolder(StrObj("5"));
+	f.client->SyncAccount();
+	f.Settle();
+	EXPECT_EQ(EasClient::State_Syncing, f.client->GetState());
+	ASSERT_EQ(2u, f.client->syncs.size());
+	EXPECT_EQ("5", f.client->syncs[0]->Request(0).collectionId);
+	EXPECT_EQ("K4", f.client->syncs[0]->Request(0).syncKey);
+	EXPECT_EQ("8", f.client->syncs[1]->Request(0).collectionId);
+	EXPECT_EQ("0", f.client->syncs[1]->Request(0).syncKey);
+}
+
+// During the handshake of a first login: run when the folder list is in.
+TEST(EasClientSyncTest, SyncFolderDuringTheHandshakeRunsAfterIt)
+{
+	ClientFixture f;
+	f.StoreAccount("16.1", "policy-9", "0", 15);
+	f.client->SyncFolder(StrObj("8"));
+	f.Settle();
+	ASSERT_EQ(1u, f.client->folderSyncs.size());
+	EXPECT_EQ(0u, f.client->syncs.size());
+	f.AnswerFolderSync(MailboxFolders());
+	ASSERT_EQ(1u, f.client->syncs.size());
+	EXPECT_EQ("8", f.client->syncs[0]->LastRequest().collectionId);
+}
+
+// A client another request made is idle with no folders read; a syncFolder
+// reads them first. One for a folder the account does not have ends there.
+TEST(EasClientSyncTest, SyncFolderOnAnIdleClientWithoutFoldersReadsThemFirst)
+{
+	ClientFixture f;
+	f.StoreAccount("16.1", "policy-9", "F7", 15);
+	f.StoreFolder("5", "Inbox", EasFolderType::DefaultInbox, "K4");
+	f.client->CheckQueue();
+	f.Settle();
+	ASSERT_EQ(EasClient::State_Idle, f.client->GetState());
+	ASSERT_EQ(0u, f.db->CallCount("GetFolders"));
+
 	f.client->SyncFolder(StrObj("5"));
 	f.Settle();
-	EXPECT_EQ(EasClient::State_NeedsAccountInfo, f.client->GetState());
+	EXPECT_EQ(1u, f.db->CallCount("GetFolders"));
+	ASSERT_EQ(1u, f.client->syncs.size());
+	EXPECT_EQ("K4", f.client->syncs[0]->LastRequest().syncKey);
+
+	f.client->SyncFolder(StrObj("no-such-folder"));
+	f.Settle();
+	EXPECT_EQ(1u, f.db->CallCount("GetFolders"));
+	EXPECT_EQ(1u, f.client->syncs.size());
+}
+
+// The same for a syncAccount: it used to find no folders and end at once.
+TEST(EasClientSyncTest, SyncAccountOnAnIdleClientWithoutFoldersReadsThemFirst)
+{
+	ClientFixture f;
+	f.StoreAccount("16.1", "policy-9", "F7", 15);
+	f.StoreFolder("5", "Inbox", EasFolderType::DefaultInbox, "K4");
+	f.client->CheckQueue();
+	f.Settle();
+	ASSERT_EQ(EasClient::State_Idle, f.client->GetState());
+
+	f.client->SyncAccount();
+	f.Settle();
+	EXPECT_EQ(1u, f.db->CallCount("GetFolders"));
+	ASSERT_EQ(1u, f.client->syncs.size());
+	EXPECT_EQ(EasClient::State_Syncing, f.client->GetState());
+}
+
+// An account that has no folders is asked for them once, not for ever.
+TEST(EasClientSyncTest, AnAccountWithoutFoldersIsAskedForThemOnce)
+{
+	ClientFixture f;
+	f.StoreAccount("16.1", "policy-9", "F7", 15);
+	f.client->SyncAccount();
+	f.Settle();
+	EXPECT_EQ(1u, f.db->CallCount("GetFolders"));
+	EXPECT_EQ(EasClient::State_Idle, f.client->GetState());
+	f.client->SyncAccount();
+	f.client->SyncFolder(StrObj("5"));
+	f.Settle();
+	EXPECT_EQ(1u, f.db->CallCount("GetFolders"));
 	EXPECT_EQ(0u, f.client->syncs.size());
-	EXPECT_TRUE(f.db->Calls().empty());
+}
+
+// A syncFolder for a client that is in error or shut down is not kept.
+TEST(EasClientSyncTest, SyncFolderInErrorOrShutDownIsNotRemembered)
+{
+	ClientFixture f;
+	f.StoreAccount("16.1", "policy-9", "F7", 15);
+	f.StoreFolder("5", "Inbox", EasFolderType::DefaultInbox, "K4");
+	f.client->SetState(EasClient::State_Shutdown);
+	f.client->SyncFolder(StrObj("5"));
+	f.client->SetState(EasClient::State_Error);
+	f.client->SyncFolder(StrObj("5"));
+	f.client->SetState(EasClient::State_NeedsAccountInfo);
+	f.client->CheckQueue();
+	f.Settle();
+	EXPECT_EQ(EasClient::State_Idle, f.client->GetState());
+	EXPECT_EQ(0u, f.client->syncs.size());
 }
 
 TEST(EasClientSyncTest, SyncAccountInErrorOrShutDownDoesNothing)

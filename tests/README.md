@@ -138,6 +138,22 @@ Tests that pin a fixed bug:
   `SyncAccountDuringTheHandshakeRunsAfterIt`: a syncAccount that reaches a
   client without its account (the first one after the service starts) is
   kept and run once the account is there. It used to be dropped
+- `EasClientSyncTest.SyncFolderOnAColdClientLoadsTheAccountThenSyncsThatFolder`,
+  `ARememberedSyncFolderKeepsItsResetFlag`,
+  `SyncFolderDuringTheHandshakeRunsAfterIt`: the same for a syncFolder,
+  with its reset flag; and `SyncAccountOnAnIdleClientWithoutFoldersReadsThemFirst`,
+  `SyncFolderOnAnIdleClientWithoutFoldersReadsThemFirst`: a client that
+  another request made (a sendMail) is idle without having read its
+  folders, and a sync found none to sync
+- `EasClientStateTest.TheNextSyncAccountRetriesAFailedOptions`,
+  `TheNextSyncAccountRetriesAFailedProvision`,
+  `TheNextSyncFolderRetriesAFailedFolderSync`: a failed step of the
+  handshake leaves the client needing that step, and the next request sends
+  it again. The client used to wait in the step's state until a new seed
+- `EasClientStateTest.ARefusedFolderSyncKeyIsRetriedFromZero`,
+  `ASecondRefusedFolderSyncKeyFailsTheCommand`: FolderSync status 9 is
+  answered with one request from key 0. The command used to reset its key
+  and then neither send nor end
 - `EasClientSeedTest.ASecondSeedBeforeTheFirstIsAnsweredReplacesIt`,
   `FoldersAskedForTwiceAreLoadedOnce`,
   `EasClientCredentialsTest.ASecondReadReplacesTheFirst`,

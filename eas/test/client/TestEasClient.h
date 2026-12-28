@@ -197,7 +197,7 @@ public:
 	const std::vector<EasFolder>& Folders() const { return m_folders; }
 	// A folder by server id; fails the test when the client has none.
 	EasFolder Folder(const std::string& serverId) const;
-	void AddFolder(const EasFolder& folder) { m_folders.push_back(folder); }
+	void AddFolder(const EasFolder& folder) { m_folders.push_back(folder); m_foldersLoaded = true; }
 	bool PingActive() const { return m_pingActive; }
 	bool SyncWhenReady() const { return m_syncAfterFolderSync; }
 	std::string FolderSyncKey() const { return m_folderSyncKey; }

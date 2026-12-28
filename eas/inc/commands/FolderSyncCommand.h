@@ -71,6 +71,9 @@ private:
     int                         m_status;
     bool                        m_deferNotify;  // wait for save response before notifying client
     bool                        m_existingFolderIdsResolved;
+    // Status 9 (invalid sync key) was answered with a second request from key
+    // 0 already; it is not answered so again.
+    bool                        m_retriedInvalidKey;
     std::map<std::string, MojObject>  m_existingFolderIds;  // serverId -> _id
 
     MojDbClient::Signal::Slot<FolderSyncCommand>  m_saveFoldersSlot;
