@@ -34,9 +34,12 @@
 #include <vector>
 
 class EasBusDispatcher;
+class EasCommand;
 class EasConfig;
 class DatabaseInterface;
+class PingCommand;
 class PowerManager;
+class SyncCommand;
 
 /**
  * EasClient - Main client class for Exchange ActiveSync
@@ -191,6 +194,15 @@ protected:
     void QueuePingCommand();
     void CancelPingCommand();
 
+    // Where the state machine makes its commands, one virtual for each kind. The
+    // unit tests override these to hand back commands whose requests stay in the
+    // test instead of going to curl; nothing else does.
+    virtual MojRefCountedPtr<EasCommand> CreateOptionsCommand();
+    virtual MojRefCountedPtr<EasCommand> CreateProvisionCommand();
+    virtual MojRefCountedPtr<EasCommand> CreateFolderSyncCommand();
+    virtual MojRefCountedPtr<SyncCommand> CreateSyncCommand(const MojObject& folderId);
+    virtual MojRefCountedPtr<PingCommand> CreatePingCommand();
+
     // db8 persistence (fire-and-forget from the caller's perspective — a command
     // completes on the EAS protocol round trip, not on the local db8 write; see
     // the *Response handlers below, which just log outcome).
@@ -271,7 +283,8 @@ protected:
     // calls SyncAccount() instead of just going idle, so a freshly created account
     // — or a cold client after a restart, whose in-memory m_folders is empty until
     // a FolderSync repopulates it — actually pulls mail without waiting for an
-    // external syncAccount call.
+    // external syncAccount call. SyncAccount() sets it too when it is called
+    // before the client is ready (see there), so that request is not lost.
     bool            m_syncAfterFolderSync;
 
     // Account-save serialization. OptionsSuccess/ProvisionSuccess/FolderSyncSuccess

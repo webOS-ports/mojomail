@@ -28,13 +28,33 @@
 #include "commands/SyncCommand.h"
 #include "commands/PingCommand.h"
 
-#include <cstring>
 #include <string>
 
 using namespace boost;
 using namespace std;
 
 MojLogger EasClient::s_log("com.palm.eas.client");
+
+namespace {
+
+// obj[key] when it is a string that is not empty. MojObject's own string
+// getter turns a value of any type into text - null into "null", an object
+// into its JSON - and that must not pass for a token or an id in a reply.
+bool GetNonEmptyString(const MojObject& obj, const MojChar* key, std::string& out)
+{
+    MojObject value;
+    if (!obj.get(key, value) || value.type() != MojObject::TypeString) {
+        return false;
+    }
+    MojString str;
+    if (value.stringValue(str) != MojErrNone || str.length() == 0) {
+        return false;
+    }
+    out = str.data();
+    return true;
+}
+
+} // namespace
 
 // State names for logging (matches binary's stateNames array)
 static const char* s_stateNames[] = {
@@ -275,8 +295,35 @@ void EasClient::SyncAccount()
     MojLogInfo(m_log, "SyncAccount requested for %s", m_accountIdString.c_str());
 
     if (m_state == State_Idle) {
+        m_syncAfterFolderSync = false;
         SetState(State_Syncing);
         QueueSyncCommands();
+        return;
+    }
+
+    switch (m_state) {
+        case State_NeedsAccountInfo:
+        case State_GettingAccount:
+        case State_NeedsOptions:
+        case State_GettingOptions:
+        case State_NeedsProvision:
+        case State_Provisioning:
+        case State_NeedsFolderSync:
+        case State_FolderSyncing:
+            // Not ready yet. After a restart of the service the client of an
+            // account is made by the first request for it, and when that is a
+            // syncAccount nothing else loads the account: the request used to be
+            // dropped here, and so was every one after it, until an
+            // accountCreated/accountUpdated seeded the client. Remember it —
+            // GetAccountResponse() or FolderSyncSuccess() runs it once the client
+            // is idle — and start loading the account if nothing has yet.
+            m_syncAfterFolderSync = true;
+            CheckQueue();
+            break;
+
+        default:
+            // Syncing already, pinging, in error or shut down: as before, nothing.
+            break;
     }
 }
 
@@ -295,7 +342,7 @@ void EasClient::SyncFolder(const MojObject& folderId, bool reset)
     for (size_t i = 0; i < m_folders.size(); ++i) {
         if (m_folders[i].GetId() == folderId ||
             m_folders[i].GetServerId() == folderIdString) {
-            MojRefCountedPtr<SyncCommand> cmd(new SyncCommand(*this, m_folders[i].GetId()));
+            MojRefCountedPtr<SyncCommand> cmd = CreateSyncCommand(m_folders[i].GetId());
             cmd->SetFolderServerId(m_folders[i].GetServerId());
             cmd->SetCollectionClass(m_folders[i].GetCollectionClass());
             if (reset) {
@@ -434,6 +481,9 @@ void EasClient::PurgeAccountData()
     // PurgeFoldersResponse() does the mail/folder/account deletes once the folder
     // list is in hand. The client is deliberately left alive by the caller until
     // these complete (the slots own the in-flight requests).
+    // A purge asked for again while the folder lookup of the first is out
+    // replaces that lookup: no slot may be on two requests.
+    m_purgeFoldersSlot.cancel();
     MojErr err = m_dbInterface->GetFolders(m_purgeFoldersSlot, m_accountId);
     if (err != MojErrNone) {
         MojLogError(m_log, "PurgeAccountData: folder lookup failed to issue: %d", (int)err);
@@ -498,6 +548,7 @@ void EasClient::LoadFoldersFromDatabase()
     }
 
     MojLogInfo(m_log, "Loading folders from db for account %s", m_accountIdString.c_str());
+    m_loadFoldersSlot.cancel();  // as in GetAccountFromDatabase(): one request per slot
     MojErr err = m_dbInterface->GetFolders(m_loadFoldersSlot, m_accountId);
     if (err != MojErrNone) {
         MojLogError(m_log, "LoadFoldersFromDatabase failed to issue request: %d", (int)err);
@@ -572,6 +623,11 @@ void EasClient::GetAccountFromDatabase()
         return;
     }
 
+    // A lookup that is still on its way is replaced by this one. A slot must
+    // not be connected to two requests (db8 links it into both signals' lists
+    // and corrupts them), and a seed can arrive while the lookup a queued
+    // command or an earlier seed started is unanswered.
+    m_getAccountSlot.cancel();
     MojErr err = m_dbInterface->GetAccount(m_getAccountSlot, m_accountId);
     if (err != MojErrNone) {
         MojLogError(m_log, "GetAccountFromDatabase failed to issue request: %d", (int)err);
@@ -664,6 +720,18 @@ MojErr EasClient::GetAccountResponse(MojObject& response, MojErr errCode)
     account->FromDatabase(accountObj);
     SetAccount(account);
 
+    if (m_syncAfterFolderSync && m_state == State_Idle) {
+        // A syncAccount came in while the account was being loaded (see
+        // SyncAccount()) and the stored account needs no handshake. As after a
+        // seed: a client that has no folders yet reads them first, then syncs.
+        m_syncAfterFolderSync = false;
+        if (m_folders.empty()) {
+            LoadFoldersFromDatabase();
+        } else {
+            SyncAccount();
+        }
+    }
+
     return MojErrNone;
 }
 
@@ -706,6 +774,7 @@ void EasClient::SeedAccountWithCredentials(const boost::shared_ptr<EasAccount>& 
     MojLogInfo(m_log, "Fetching credentials from Accounts service for account %s",
                m_accountIdString.c_str());
     try {
+        m_readCredsSlot.cancel();  // an earlier request not answered yet is replaced
         SendRequest(m_readCredsSlot, "com.palm.service.accounts", "readCredentials", payload);
     } catch (const std::exception& e) {
         MojLogError(m_log, "readCredentials request failed to send: %s", e.what());
@@ -727,15 +796,8 @@ MojErr EasClient::ReadCredentialsResponse(MojObject& response, MojErr errCode)
     std::string accessToken, refreshToken;
     MojObject credentials;
     if (response.get("credentials", credentials)) {
-        MojString s;
-        bool found = false;
-        if (credentials.get("accessToken", s, found) == MojErrNone && found && s.length() > 0) {
-            accessToken = s.data();
-        }
-        found = false;
-        if (credentials.get("refreshToken", s, found) == MojErrNone && found && s.length() > 0) {
-            refreshToken = s.data();
-        }
+        (void) GetNonEmptyString(credentials, "accessToken", accessToken);
+        (void) GetNonEmptyString(credentials, "refreshToken", refreshToken);
     }
 
     if (accessToken.empty() || !m_account) {
@@ -768,6 +830,8 @@ void EasClient::EnsurePimCapabilities()
     MojObject payload;
     payload.put("accountId", m_accountId);
     try {
+        // Every seed asks; an earlier request not answered yet is replaced.
+        m_getAccountInfoSlot.cancel();
         SendRequest(m_getAccountInfoSlot, "com.palm.service.accounts", "getAccountInfo", payload);
     } catch (const std::exception& e) {
         MojLogWarning(m_log, "EnsurePimCapabilities: getAccountInfo send failed: %s", e.what());
@@ -809,22 +873,20 @@ MojErr EasClient::GetAccountInfoResponse(MojObject& response, MojErr errCode)
     if (account.get("capabilityProviders", providers)) {
         for (MojObject::ConstArrayIterator it = providers.arrayBegin();
              it != providers.arrayEnd(); ++it) {
-            MojString cap;
-            bool found = false;
-            if (it->get("capability", cap, found) == MojErrNone && found) {
+            std::string cap;
+            if (GetNonEmptyString(*it, "capability", cap)) {
                 for (size_t i = 0; i < kWantedCount; ++i) {
-                    if (strcmp(cap.data(), kWanted[i].capability) == 0) {
+                    if (cap == kWanted[i].capability) {
                         present[i] = true;
                     }
                 }
             }
-            MojString id;
-            found = false;
-            if (it->get("id", id, found) == MojErrNone && found && id.length() > 0) {
+            std::string id;
+            if (GetNonEmptyString(*it, "id", id)) {
                 // Carry the existing provider ids forward — modifyAccount replaces
                 // the whole set, so dropping them would disable MAIL.
                 MojObject p;
-                p.putString("id", id.data());
+                p.putString("id", id.c_str());
                 newProviders.push(p);
             }
         }
@@ -841,10 +903,8 @@ MojErr EasClient::GetAccountInfoResponse(MojObject& response, MojErr errCode)
 
     // Derive each missing provider id from the templateId (both the com.palm.eas and
     // com.palm.eas.bridge templates name providers "<templateId>.<suffix>").
-    MojString templateId;
-    bool found = false;
-    account.get("templateId", templateId, found);
-    if (!found || templateId.length() == 0) {
+    std::string templateId;
+    if (!GetNonEmptyString(account, "templateId", templateId)) {
         MojLogWarning(m_log, "getAccountInfo: no templateId; cannot add PIM capabilities");
         return MojErrNone;
     }
@@ -852,7 +912,7 @@ MojErr EasClient::GetAccountInfoResponse(MojObject& response, MojErr errCode)
     std::string added;
     for (size_t i = 0; i < kWantedCount; ++i) {
         if (present[i]) { continue; }
-        std::string pid = std::string(templateId.data()) + "." + kWanted[i].suffix;
+        std::string pid = templateId + "." + kWanted[i].suffix;
         MojObject p;
         p.putString("id", pid.c_str());
         newProviders.push(p);
@@ -869,6 +929,7 @@ MojErr EasClient::GetAccountInfoResponse(MojObject& response, MojErr errCode)
     MojLogInfo(m_log, "Adding PIM capabilities [%s] to account %s so Calendar/Contacts/GAL surface it",
                added.c_str(), m_accountIdString.c_str());
     try {
+        m_modifyCapsSlot.cancel();
         SendRequest(m_modifyCapsSlot, "com.palm.service.accounts", "modifyAccount", payload);
     } catch (const std::exception& e) {
         MojLogWarning(m_log, "EnsurePimCapabilities: modifyAccount send failed: %s", e.what());
@@ -972,22 +1033,44 @@ MojErr EasClient::SaveAccountResponse(MojObject& response, MojErr errCode)
 void EasClient::RunOptionsCommand()
 {
     MojLogTrace(m_log);
-    MojRefCountedPtr<OptionsCommand> cmd(new OptionsCommand(*this));
-    QueueCommand(cmd);
+    QueueCommand(CreateOptionsCommand());
 }
 
 void EasClient::RunProvisionCommand()
 {
     MojLogTrace(m_log);
-    MojRefCountedPtr<ProvisionCommand> cmd(new ProvisionCommand(*this));
-    QueueCommand(cmd);
+    QueueCommand(CreateProvisionCommand());
 }
 
 void EasClient::RunFolderSyncCommand()
 {
     MojLogTrace(m_log);
-    MojRefCountedPtr<FolderSyncCommand> cmd(new FolderSyncCommand(*this));
-    QueueCommand(cmd);
+    QueueCommand(CreateFolderSyncCommand());
+}
+
+MojRefCountedPtr<EasCommand> EasClient::CreateOptionsCommand()
+{
+    return MojRefCountedPtr<EasCommand>(new OptionsCommand(*this));
+}
+
+MojRefCountedPtr<EasCommand> EasClient::CreateProvisionCommand()
+{
+    return MojRefCountedPtr<EasCommand>(new ProvisionCommand(*this));
+}
+
+MojRefCountedPtr<EasCommand> EasClient::CreateFolderSyncCommand()
+{
+    return MojRefCountedPtr<EasCommand>(new FolderSyncCommand(*this));
+}
+
+MojRefCountedPtr<SyncCommand> EasClient::CreateSyncCommand(const MojObject& folderId)
+{
+    return MojRefCountedPtr<SyncCommand>(new SyncCommand(*this, folderId));
+}
+
+MojRefCountedPtr<PingCommand> EasClient::CreatePingCommand()
+{
+    return MojRefCountedPtr<PingCommand>(new PingCommand(*this));
 }
 
 void EasClient::QueueSyncCommands()
@@ -1017,7 +1100,7 @@ void EasClient::QueueSyncCommands()
             continue;
         }
 
-        MojRefCountedPtr<SyncCommand> cmd(new SyncCommand(*this, folder.GetId()));
+        MojRefCountedPtr<SyncCommand> cmd = CreateSyncCommand(folder.GetId());
         cmd->SetFolderServerId(folder.GetServerId());
         cmd->SetCollectionClass(folder.GetCollectionClass());
         cmd->SetSyncKey(folder.GetSyncKey());
@@ -1038,7 +1121,7 @@ void EasClient::QueuePingCommand()
 {
     MojLogTrace(m_log);
 
-    MojRefCountedPtr<PingCommand> cmd(new PingCommand(*this));
+    MojRefCountedPtr<PingCommand> cmd = CreatePingCommand();
     cmd->SetHeartbeatInterval(m_pingHeartbeat);
     for (size_t i = 0; i < m_folders.size(); ++i) {
         // Monitor the same collection classes we sync (see QueueSyncCommands).
@@ -1223,7 +1306,7 @@ void EasClient::SyncComplete(const std::string& folderId,
     // If more available, queue another sync for this folder right away.
     if (moreAvailable && folder) {
         MojLogInfo(m_log, "More items available, queueing another sync for folder %s", folderId.c_str());
-        MojRefCountedPtr<SyncCommand> cmd(new SyncCommand(*this, folder->GetId()));
+        MojRefCountedPtr<SyncCommand> cmd = CreateSyncCommand(folder->GetId());
         cmd->SetFolderServerId(folder->GetServerId());
         cmd->SetCollectionClass(folder->GetCollectionClass());
         cmd->SetSyncKey(newSyncKey);

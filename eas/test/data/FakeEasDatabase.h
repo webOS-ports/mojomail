@@ -99,6 +99,8 @@ public:
 	bool Pump();
 	// Pump until nothing is queued; returns the number of calls answered.
 	int RunUntilIdle();
+	// The bus went away: the calls not answered yet never will be.
+	void DropPending();
 
 	// --- faults ---
 	// The next call of this method is answered with err and changes nothing.

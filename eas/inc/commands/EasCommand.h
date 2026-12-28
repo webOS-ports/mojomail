@@ -138,7 +138,9 @@ protected:
     // call this instead of curl_easy_perform(). When m_runTransferSync is set the
     // transfer runs inline on the calling (main) thread instead — see FetchCommand,
     // whose caller reads the result synchronously right after Run().
-    void PerformTransferAsync(CURL* curl, struct curl_slist* ownedHeaders);
+    // Virtual for the unit tests, like SendRequest() above: OptionsCommand builds
+    // its own handle, and this is where its request would leave for the network.
+    virtual void PerformTransferAsync(CURL* curl, struct curl_slist* ownedHeaders);
 
     // Invoked on the MAIN thread once the worker transfer completes. Default
     // routes a transport error to HandleHttpError() and a completed transfer to

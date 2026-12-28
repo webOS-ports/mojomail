@@ -33,6 +33,7 @@ CM = "common/src/client/CommandManager.cpp"
 CMH = "common/include/public/email-common/client/CommandManager.h"
 AEW = "common/src/email/AsyncEmailWriter.cpp"
 SC = "eas/src/commands/SyncCommand.cpp"
+EC = "eas/src/EasClient.cpp"
 DBI = "eas/src/data/DatabaseInterface.cpp"
 
 # name, file, text, replacement, what should catch it
@@ -312,6 +313,73 @@ MUTANTS = [
     ("eas-too-many-pending-rows-listed", "eas/src/commands/SyncCommand.cpp",
      "    if (others > kMaxPendingRows) {", "    if (others > kMaxPendingRows && m_otherChangeRev < 0) {",
      "SyncUploadTest.TooManyRowsToNameHoldTheWatermarkBack"),
+    # The account state machine of EasClient (eas/test/client/EasClient*Test.cpp).
+    # A syncAccount that makes the client used to be dropped, and every one
+    # after it, until something seeded the client.
+    ("eas-client-cold-sync-dropped", EC,
+     "            m_syncAfterFolderSync = true;\n            CheckQueue();\n", "",
+     "EasClientSyncTest.SyncAccountOnAColdClientLoadsTheAccountThenSyncs"),
+    ("eas-client-cold-sync-not-run-after-load", EC,
+     "    if (m_syncAfterFolderSync && m_state == State_Idle) {", "    if (false) {",
+     "EasClientSyncTest.SyncAccountOnAColdClientLoadsTheAccountThenSyncs"),
+    # One request per slot: a second seed, read or purge replaces the first
+    ("eas-client-account-lookup-on-two-requests", EC,
+     "    m_getAccountSlot.cancel();\n", "",
+     "EasClientSeedTest.ASecondSeedBeforeTheFirstIsAnsweredReplacesIt"),
+    ("eas-client-folder-lookup-on-two-requests", EC,
+     "    m_loadFoldersSlot.cancel();  // as in GetAccountFromDatabase(): one request per slot\n", "",
+     "EasClientSeedTest.FoldersAskedForTwiceAreLoadedOnce"),
+    ("eas-client-credentials-read-on-two-requests", EC,
+     "        m_readCredsSlot.cancel();  // an earlier request not answered yet is replaced\n", "",
+     "EasClientCredentialsTest.ASecondReadReplacesTheFirst"),
+    ("eas-client-purge-lookup-on-two-requests", EC,
+     "    m_purgeFoldersSlot.cancel();\n", "",
+     "EasClientPurgeTest.APurgeAskedForTwiceStartsOverCleanly"),
+    # null is no token
+    ("eas-client-null-token-taken-as-text", EC,
+     "    if (!obj.get(key, value) || value.type() != MojObject::TypeString) {",
+     "    if (!obj.get(key, value)) {",
+     "EasClientCredentialsTest.WithoutATokenTheAccountIsInError"),
+    # A token refresh updates the one record and does not provision again
+    ("eas-client-refresh-forgets-the-record", EC,
+     "            merged->FromDatabase(accountObj);\n", "",
+     "EasClientSeedTest.ATokenRefreshOnAColdClientUpdatesTheRecordAndSyncs"),
+    ("eas-client-refresh-keeps-old-token", EC,
+     "            if (!seed->GetAccessToken().empty())  merged->SetAccessToken(seed->GetAccessToken());\n", "",
+     "EasClientSeedTest.ATokenRefreshOnAColdClientUpdatesTheRecordAndSyncs"),
+    # One account record: saves are serialised and carry _id and _rev
+    ("eas-client-saves-in-parallel", EC,
+     "    if (m_saveInFlight) {\n        m_saveAgain = true;\n        return;\n    }\n", "",
+     "EasClientSaveTest.SavesDuringASaveAreFoldedIntoOne"),
+    ("eas-client-save-forgets-rev", EC,
+     "                m_account->SetRev(rev);", "",
+     "EasClientSaveTest.EverySaveAfterTheFirstUpdatesTheSameRecord"),
+    # What is synced and watched, and when the push runs
+    ("eas-client-notes-folder-synced", EC,
+     "            continue;\n        }\n\n        MojRefCountedPtr<SyncCommand> cmd = CreateSyncCommand(folder.GetId());",
+     "        }\n\n        MojRefCountedPtr<SyncCommand> cmd = CreateSyncCommand(folder.GetId());",
+     "EasClientSyncTest.SyncAccountSyncsEveryFolderOfASyncedClass"),
+    ("eas-client-push-on-a-schedule", EC,
+     "    if (m_account && m_account->GetSyncFrequency() != 0) {", "    if (false) {",
+     "EasClientSyncTest.AnAccountOnAScheduleDoesNotPush"),
+    ("eas-client-more-available-ignored", EC,
+     "    if (moreAvailable && folder) {", "    if (false) {",
+     "EasClientSyncTest.MoreAvailableQueuesTheNextWindowWithTheNewKey"),
+    ("eas-client-folders-doubled-by-refetch", EC,
+     "                m_folders[j] = folders[i];\n                replaced = true;",
+     "                m_folders[j] = folders[i];",
+     "EasClientFolderTest.FolderSyncRequiredFetchesTheListAgainWithoutDoublingIt"),
+    ("eas-client-duplicate-folder-rows-loaded", EC,
+     "                    if (m_folders[i].GetServerId() == folder.GetServerId()) {",
+     "                    if (false) {",
+     "EasClientSeedTest.DuplicateFolderRecordsAreLoadedOnce"),
+    # An account without a server has no URL to send OPTIONS to
+    ("eas-options-sent-without-a-server", "eas/src/commands/OptionsCommand.cpp",
+     "        if (!url.empty() && url.find(\"/Microsoft-Server-ActiveSync\") == std::string::npos) {\n"
+     "            if (url[url.length() - 1] != '/') {",
+     "        if (url.find(\"/Microsoft-Server-ActiveSync\") == std::string::npos) {\n"
+     "            if (!url.empty() && url[url.length() - 1] != '/') {",
+     "EasClientStateTest.AnAccountWithoutARecordStartsBlankAndStopsAtOptions"),
 ]
 
 TREE = os.path.join(opts.work, "src")

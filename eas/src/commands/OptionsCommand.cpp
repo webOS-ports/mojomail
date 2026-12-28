@@ -46,9 +46,11 @@ void OptionsCommand::Run()
     std::string url;
     if (m_client.GetAccount()) {
         url = m_client.GetAccount()->GetServerUrl();
-        // Ensure URL ends with /Microsoft-Server-ActiveSync
-        if (url.find("/Microsoft-Server-ActiveSync") == std::string::npos) {
-            if (!url.empty() && url[url.length() - 1] != '/') {
+        // Ensure URL ends with /Microsoft-Server-ActiveSync. An account without a
+        // server stays without a URL, for the check below: with the path appended
+        // it was sent to a host named "Microsoft-Server-ActiveSync".
+        if (!url.empty() && url.find("/Microsoft-Server-ActiveSync") == std::string::npos) {
+            if (url[url.length() - 1] != '/') {
                 url += "/";
             }
             url += "Microsoft-Server-ActiveSync";

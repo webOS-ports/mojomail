@@ -28,7 +28,7 @@ directory:
 | `mojomail-imap-tests` | the IMAP response parsers, the request manager, UID maps, folder list diffs, special-folder picking, the sync engine, local-change sync, the login errors, the IDLE refresh limit |
 | `mojomail-pop-tests` | the old-emails cache |
 | `mojomail-smtp-tests` | CRLF termination, account validation |
-| `mojomail-eas-tests` | the command slot-leak fix (a failed EAS command releases its CommandManager slot, and Complete() is idempotent); what the calendar, contact and task adapters upload; the Sync command against a fake database and server, both ways; the queries DatabaseInterface sends to db8 |
+| `mojomail-eas-tests` | the command slot-leak fix (a failed EAS command releases its CommandManager slot, and Complete() is idempotent); what the calendar, contact and task adapters upload; the Sync command against a fake database and server, both ways; the queries DatabaseInterface sends to db8; EasClient's state machine, command queue, account record and lifecycle (`eas/test/client/`), with its commands answered by the test and the bus by `FakeBus` |
 
 The services' tests are linked from the service's own objects (the
 `mojomail-<service>-core` object library, everything but `main()`), with the

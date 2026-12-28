@@ -382,6 +382,17 @@ int FakeEasDatabase::RunUntilIdle()
 	return answered;
 }
 
+void FakeEasDatabase::DropPending()
+{
+	// A caller's slot is let go with its request, and that can be what kept
+	// the caller alive: take the queue out first, so that nothing a caller
+	// does on its way out finds it half cleared.
+	std::deque<MojRefCountedPtr<Reply> > dropped;
+	dropped.swap(m_queue);
+	dropped.clear();
+	m_current.reset();
+}
+
 void FakeEasDatabase::FailNext(const std::string& method, MojErr err)
 {
 	m_failNext[method] = err;
