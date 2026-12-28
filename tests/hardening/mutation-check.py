@@ -34,6 +34,7 @@ CMH = "common/include/public/email-common/client/CommandManager.h"
 AEW = "common/src/email/AsyncEmailWriter.cpp"
 SC = "eas/src/commands/SyncCommand.cpp"
 EC = "eas/src/EasClient.cpp"
+ED = "eas/src/EasBusDispatcher.cpp"
 DBI = "eas/src/data/DatabaseInterface.cpp"
 
 # name, file, text, replacement, what should catch it
@@ -380,6 +381,68 @@ MUTANTS = [
      "        if (url.find(\"/Microsoft-Server-ActiveSync\") == std::string::npos) {\n"
      "            if (!url.empty() && url[url.length() - 1] != '/') {",
      "EasClientStateTest.AnAccountWithoutARecordStartsBlankAndStopsAtOptions"),
+    # The bus methods (eas/test/dispatcher). A field of the wrong type is not
+    # there: db8 turns null into the text "null", which went out as the token
+    ("eas-dispatcher-null-token-taken-as-text", ED,
+     "    if (!obj.get(key, value) || value.type() != MojObject::TypeString) {",
+     "    if (!obj.get(key, value)) {",
+     "EasDispatcherAccountTest.AccountUpdatedWithoutATokenAsksTheAccountsService"),
+    ("eas-dispatcher-client-for-any-account-id", ED,
+     "    if (!payload.get(\"accountId\", value) || value.type() != MojObject::TypeString) {",
+     "    if (!payload.get(\"accountId\", value)) {",
+     "EasDispatcherTest.AnAccountIdThatIsNotAStringIsMissing"),
+    # createBridgeAccount: a request that could not be sent left it "in
+    # progress" for good
+    ("eas-dispatcher-bridge-stuck-after-failed-send", ED,
+     "        m_pendingCreateMsg.reset();\n        m_pendingServer.clear();",
+     "        m_pendingServer.clear();",
+     "EasDispatcherBridgeTest.ARequestThatCannotBeSentFailsTheCallAndFreesTheNext"),
+    ("eas-dispatcher-bridge-account-not-seeded", ED,
+     "        GetOrCreateClient(accountId)->SeedAccount(account);\n", "",
+     "EasDispatcherBridgeTest.TheNewAccountIsSeededAndTheCallerGetsItsId"),
+    # accountCreated / accountUpdated / accountDeleted
+    ("eas-dispatcher-device-id-over-32", ED,
+     "        if (deviceId.size() > 32) deviceId.resize(32);   // EAS DeviceId <= 32 chars\n    }\n"
+     "    if (deviceType.empty())",
+     "    }\n    if (deviceType.empty())",
+     "EasDispatcherAccountTest.TheDeviceIdIsMadeFromTheAccountId"),
+    ("eas-dispatcher-keystore-not-asked", ED,
+     "    if (!accessToken.empty() || !password.empty()) {", "    if (true) {",
+     "EasDispatcherAccountTest.AccountCreatedWithoutATokenAsksTheAccountsService"),
+    ("eas-dispatcher-refreshed-token-not-applied", ED,
+     "    if (!accessToken.empty()) {\n        MojLogInfo(m_log, \"AccountUpdated: applying",
+     "    if (false) {\n        MojLogInfo(m_log, \"AccountUpdated: applying",
+     "EasDispatcherAccountTest.AccountUpdatedPutsTheNewTokenInTheOneRecord"),
+    ("eas-dispatcher-deleted-account-keeps-data", ED,
+     "    client->PurgeAccountData();\n", "",
+     "EasDispatcherAccountTest.AccountDeletedRemovesTheAccountsDataAndStopsItsPush"),
+    ("eas-dispatcher-meeting-response-any-number", ED,
+     "    if (response < 1 || response > 3) {", "    if (response < 1) {",
+     "EasDispatcherMailTest.MeetingResponseNeedsTheMailAndOneOfTheThreeAnswers"),
+    # downloadAttachment
+    ("eas-dispatcher-attachment-path-in-every-part", ED,
+     "            if (GetStr(part, \"_id\") == m_partId) {\n                part.putString(\"path\", m_path.c_str());",
+     "            if (true) {\n                part.putString(\"path\", m_path.c_str());",
+     "EasDispatcherAttachmentTest.TheAttachmentIsFetchedWrittenAndItsPathStored"),
+    ("eas-dispatcher-attachment-name-as-sent", ED,
+     "                 AttSanitize(m_partId) + \".\" + ext;", "                 m_partId + \".\" + ext;",
+     "EasDispatcherAttachmentTest.TheFileNameComesFromTheMailThePartAndTheType"),
+    ("eas-dispatcher-attachment-unanswered-without-merge", ED,
+     "            MojLogWarning(m_log, \"DownloadAttachment: db merge could not be issued (%d)\", (int)err);\n"
+     "            ReplyFinal();\n",
+     "            MojLogWarning(m_log, \"DownloadAttachment: db merge could not be issued (%d)\", (int)err);\n",
+     "EasDispatcherAttachmentTest.ThePathIsGivenEvenWhenItCannotBeStored"),
+    ("eas-fetch-base64-overflows-int", "eas/src/commands/FetchCommand.cpp",
+     "    unsigned int accum = 0;", "    int accum = 0;",
+     "runtime error: left shift"),
+    # validateAccount
+    ("eas-dispatcher-validate-403-is-no-login-error", ED,
+     "    } else if (httpCode == 401 || httpCode == 403) {", "    } else if (httpCode == 401) {",
+     "EasDispatcherValidateTest.ARejectedLoginIsABadPassword"),
+    ("eas-dispatcher-validate-redirect-not-followed", ED,
+     "            url = ctx.location;   // follow O365 regional redirect once\n            continue;",
+     "            url = ctx.location;   // follow O365 regional redirect once",
+     "EasDispatcherValidateTest.ARedirectToTheMailboxServerIsFollowedOnce"),
 ]
 
 TREE = os.path.join(opts.work, "src")

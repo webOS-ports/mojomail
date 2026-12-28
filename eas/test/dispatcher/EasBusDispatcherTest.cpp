@@ -1,0 +1,953 @@
+// @@@LICENSE
+//
+//      Copyright (c) 2026 Herman van Hazendonk <github.com@herrie.org>
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// LICENSE@@@
+
+
+// The bus methods of com.palm.eas that deal with accounts and syncing, called
+// the way the service calls them: by name, with the payload the caller sent.
+// What a method starts is looked at in the client it started it on, in the
+// database and on the bus; what it answers, in the message.
+
+#include <gtest/gtest.h>
+#include "dispatcher/TestDispatcher.h"
+
+namespace {
+
+const char* const kMethods[] = {
+	"accountCreated", "accountDeleted", "accountUpdated", "accountEnabled", "syncAccount",
+	"syncFolder", "validateAccount", "autoDiscover", "getAuthorizeUrl", "exchangeCode",
+	"downloadAttachment", "moveEmail", "deleteEmail", "sendMail", "meetingResponse", "searchGal",
+	"ping", "status", "createBridgeAccount"
+};
+const size_t kMethodCount = sizeof(kMethods) / sizeof(kMethods[0]);
+
+// The methods that act on one account.
+const char* const kAccountMethods[] = {
+	"accountCreated", "accountDeleted", "accountUpdated", "accountEnabled", "syncAccount",
+	"syncFolder", "downloadAttachment", "moveEmail", "deleteEmail", "sendMail", "meetingResponse",
+	"searchGal"
+};
+const size_t kAccountMethodCount = sizeof(kAccountMethods) / sizeof(kAccountMethods[0]);
+
+const char* const kReadCredentialsReply =
+	"{\"returnValue\":true,\"credentials\":{\"accessToken\":\"keystore-token\"}}";
+
+// What accountCreated left in the client's account.
+struct Seeded
+{
+	std::string server, username, domain, password, accessToken, refreshToken, deviceId, deviceType;
+	MojInt64 tokenExpiry;
+};
+
+Seeded SeededBy(const std::string& payload)
+{
+	DispatcherFixture f;
+	Seeded seeded = Seeded();
+	FakeMessagePtr msg = f.Call("accountCreated", payload);
+	EXPECT_TRUE(msg->Ok()) << payload;
+	f.Settle();
+	boost::shared_ptr<EasAccount> account = f.Client()->GetAccount();
+	if (!account) {
+		ADD_FAILURE() << "no account was seeded by " << payload;
+		return seeded;
+	}
+	seeded.server = account->GetServerUrl();
+	seeded.username = account->GetUsername();
+	seeded.domain = account->GetDomain();
+	seeded.password = account->GetPassword();
+	seeded.accessToken = account->GetAccessToken();
+	seeded.refreshToken = account->GetRefreshToken();
+	seeded.deviceId = account->GetDeviceId();
+	seeded.deviceType = account->GetDeviceType();
+	seeded.tokenExpiry = account->GetTokenExpiry();
+	return seeded;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Every method, whatever it is sent
+// ---------------------------------------------------------------------------
+
+TEST(EasDispatcherTest, EveryMethodOfTheServiceIsThere)
+{
+	DispatcherFixture f;
+	for (size_t i = 0; i < kMethodCount; ++i) {
+		SCOPED_TRACE(kMethods[i]);
+		FakeMessagePtr msg = f.Call(kMethods[i], "{}");
+		EXPECT_EQ(MojErrNone, msg->handlerErr);
+		EXPECT_EQ(1u, msg->Count());
+	}
+}
+
+TEST(EasDispatcherTest, AMethodThatIsNotThereIsRefused)
+{
+	DispatcherFixture f;
+	FakeMessagePtr msg = f.Call("formatDevice", "{}");
+	EXPECT_EQ(MojErrMethodNotFound, msg->handlerErr);
+	EXPECT_TRUE(msg->Failed());
+}
+
+// A payload that is no object, or an empty one, gets its one answer from
+// every method and starts nothing. (A service has aborted on "[]" before.)
+TEST(EasDispatcherTest, APayloadThatIsNoObjectIsAnsweredAndStartsNothing)
+{
+	const char* const payloads[] = {
+		"{}", "[]", "[{\"accountId\":\"account-1\"}]", "\"accountId\"", "17", "-1.5", "null", "true",
+		"[[[]]]", "{\"\":{}}"
+	};
+	for (size_t p = 0; p < sizeof(payloads) / sizeof(payloads[0]); ++p) {
+		for (size_t i = 0; i < kMethodCount; ++i) {
+			SCOPED_TRACE(std::string(kMethods[i]) + " " + payloads[p]);
+			DispatcherFixture f;
+			FakeMessagePtr msg = f.Call(kMethods[i], payloads[p]);
+			EXPECT_EQ(MojErrNone, msg->handlerErr);
+			ASSERT_EQ(1u, msg->Count());
+			EXPECT_TRUE(msg->Ok() || msg->Failed()) << ToJson(msg->Last());
+			EXPECT_EQ(0u, f.dispatcher->ClientCount());
+			EXPECT_TRUE(f.service.Requests().empty());
+			EXPECT_TRUE(f.bus.Calls().empty());
+			EXPECT_TRUE(f.db->Calls().empty());
+		}
+	}
+}
+
+// Which of them succeed on nothing at all, and which say what is missing.
+TEST(EasDispatcherTest, WhatEachMethodAnswersToAnEmptyPayload)
+{
+	DispatcherFixture f;
+	EXPECT_TRUE(f.Call("ping", "{}")->Ok());
+	EXPECT_TRUE(f.Call("status", "{}")->Ok());
+	EXPECT_TRUE(f.Call("autoDiscover", "{}")->Ok());
+	EXPECT_TRUE(f.Call("getAuthorizeUrl", "{}")->Ok());
+
+	FakeMessagePtr validate = f.Call("validateAccount", "{}");
+	EXPECT_TRUE(validate->Failed());
+	EXPECT_EQ(MailError::INTERNAL_ERROR, validate->ErrorCode());
+
+	FakeMessagePtr exchange = f.Call("exchangeCode", "{}");
+	EXPECT_TRUE(exchange->Failed());
+	EXPECT_EQ("NO_CODE", exchange->ErrorText());
+
+	FakeMessagePtr bridge = f.Call("createBridgeAccount", "{}");
+	EXPECT_TRUE(bridge->Failed());
+	EXPECT_EQ(MojErrInvalidArg, bridge->ErrorCode());
+	EXPECT_EQ("username and accessToken are required", bridge->ErrorText());
+
+	for (size_t i = 0; i < kAccountMethodCount; ++i) {
+		SCOPED_TRACE(kAccountMethods[i]);
+		FakeMessagePtr msg = f.Call(kAccountMethods[i], "{}");
+		EXPECT_TRUE(msg->Failed());
+		EXPECT_EQ(MojErrInvalidArg, msg->ErrorCode());
+		EXPECT_EQ("Missing accountId", msg->ErrorText());
+	}
+}
+
+// An account id is a string. Anything else is no account: it must not make a
+// client, which would then stay for as long as the service runs.
+TEST(EasDispatcherTest, AnAccountIdThatIsNotAStringIsMissing)
+{
+	const char* const ids[] = { "null", "17", "\"\"", "true", "{\"id\":\"account-1\"}", "[\"account-1\"]" };
+	const std::string rest =
+		",\"folderId\":\"folder-1\",\"destFolderId\":\"folder-2\",\"emailId\":\"email-1\",\"partId\":\"part-1\","
+		"\"response\":1,\"query\":\"jo\",\"accessToken\":\"token-1\"}";
+	for (size_t p = 0; p < sizeof(ids) / sizeof(ids[0]); ++p) {
+		for (size_t i = 0; i < kAccountMethodCount; ++i) {
+			SCOPED_TRACE(std::string(kAccountMethods[i]) + " " + ids[p]);
+			DispatcherFixture f;
+			FakeMessagePtr msg = f.Call(kAccountMethods[i], std::string("{\"accountId\":") + ids[p] + rest);
+			ASSERT_EQ(1u, msg->Count());
+			EXPECT_TRUE(msg->Failed());
+			EXPECT_EQ(MojErrInvalidArg, msg->ErrorCode());
+			EXPECT_EQ("Missing accountId", msg->ErrorText());
+			EXPECT_EQ(0u, f.dispatcher->ClientCount());
+			EXPECT_TRUE(f.service.Requests().empty());
+		}
+	}
+}
+
+TEST(EasDispatcherTest, PingAndAutoDiscoverAnswerAndDoNothingElse)
+{
+	DispatcherFixture f;
+	EXPECT_EQ("{\"returnValue\":true}", ToJson(f.Call("ping", "{\"anything\":[1,2]}")->Last()));
+	// Autodiscover is not implemented: the address is not looked at.
+	EXPECT_EQ("{\"returnValue\":true}",
+			  ToJson(f.Call("autoDiscover", "{\"emailAddress\":\"jo@example.invalid\"}")->Last()));
+	EXPECT_EQ(0u, f.dispatcher->ClientCount());
+}
+
+// ---------------------------------------------------------------------------
+// The clients
+// ---------------------------------------------------------------------------
+
+TEST(EasDispatcherClientTest, AnAccountHasOneClient)
+{
+	DispatcherFixture f;
+	MojRefCountedPtr<EasClient> first = f.dispatcher->GetOrCreateClient(StrObj("account-1"));
+	MojRefCountedPtr<EasClient> again = f.dispatcher->GetOrCreateClient(StrObj("account-1"));
+	MojRefCountedPtr<EasClient> other = f.dispatcher->GetOrCreateClient(StrObj("account-2"));
+	EXPECT_EQ(first.get(), again.get());
+	EXPECT_NE(first.get(), other.get());
+	EXPECT_EQ(2u, f.dispatcher->ClientCount());
+	EXPECT_EQ("account-1", first->GetAccountIdString());
+	EXPECT_EQ("account-2", other->GetAccountIdString());
+	EXPECT_EQ(&f.service, &f.dispatcher->GetService());
+	EXPECT_EQ(f.db.get(), f.dispatcher->GetDatabaseInterface().get());
+
+	// The methods of one account all reach the same client.
+	EXPECT_TRUE(f.Call("accountEnabled", "{\"accountId\":\"account-1\"}")->Ok());
+	EXPECT_TRUE(f.Call("syncAccount", "{\"accountId\":\"account-1\"}")->Ok());
+	EXPECT_EQ(2u, f.dispatcher->ClientCount());
+	EXPECT_EQ(2, TestEasClient::Live());
+}
+
+// The seam the other tests stand on: left alone, the dispatcher makes the
+// service's own client for an account.
+TEST(EasDispatcherClientTest, TheDispatcherMakesRealClientsUnlessTold)
+{
+	boost::shared_ptr<FakeEasDatabase> db(new FakeEasDatabase());
+	FakeLunaService service;
+	MojRefCountedPtr<EasBusDispatcher> dispatcher(new EasBusDispatcher(service, db));
+	MojRefCountedPtr<EasClient> client = dispatcher->GetOrCreateClient(StrObj("account-1"));
+	ASSERT_TRUE(client.get() != NULL);
+	EXPECT_TRUE(dynamic_cast<TestEasClient*>(client.get()) == NULL);
+	EXPECT_EQ("account-1", client->GetAccountIdString());
+	EXPECT_EQ(EasClient::State_NeedsAccountInfo, client->GetState());
+	EXPECT_EQ(client.get(), dispatcher->GetOrCreateClient(StrObj("account-1")).get());
+	EXPECT_EQ(0, TestEasClient::Live());
+}
+
+TEST(EasDispatcherClientTest, ARemovedClientIsGoneAndTheNextCallMakesANewOne)
+{
+	DispatcherFixture f;
+	EasClient* first = f.dispatcher->GetOrCreateClient(StrObj("account-1")).get();
+	(void) f.dispatcher->GetOrCreateClient(StrObj("account-2"));
+	f.dispatcher->made.clear();
+	ASSERT_EQ(2, TestEasClient::Live());
+
+	f.dispatcher->RemoveClient(StrObj("account-1"));
+	EXPECT_EQ(1u, f.dispatcher->ClientCount());
+	EXPECT_EQ(1, TestEasClient::Live());
+	// One that is not there.
+	f.dispatcher->RemoveClient(StrObj("account-9"));
+	EXPECT_EQ(1u, f.dispatcher->ClientCount());
+
+	MojRefCountedPtr<EasClient> second = f.dispatcher->GetOrCreateClient(StrObj("account-1"));
+	EXPECT_EQ(2u, f.dispatcher->ClientCount());
+	EXPECT_EQ(EasClient::State_NeedsAccountInfo, second->GetState());
+	(void) first;
+}
+
+TEST(EasDispatcherClientTest, ClosingTheServiceLetsEveryClientGo)
+{
+	DispatcherFixture f;
+	EXPECT_TRUE(f.Call("syncAccount", "{\"accountId\":\"account-1\"}")->Ok());
+	EXPECT_TRUE(f.Call("accountCreated", "{\"accountId\":\"account-2\",\"accessToken\":\"token-2\"}")->Ok());
+	f.Settle();
+	f.dispatcher->made.clear();
+	ASSERT_EQ(2, TestEasClient::Live());
+
+	EXPECT_EQ(MojErrNone, f.dispatcher->close());
+	f.bus.Drop();
+	f.db->DropPending();
+	EXPECT_EQ(0u, f.dispatcher->ClientCount());
+	EXPECT_EQ(0, TestEasClient::Live());
+
+	// And the service can be used again after it.
+	EXPECT_TRUE(f.Call("syncAccount", "{\"accountId\":\"account-1\"}")->Ok());
+	EXPECT_EQ(1u, f.dispatcher->ClientCount());
+}
+
+TEST(EasDispatcherClientTest, StatusListsTheClientsAndTheirStates)
+{
+	DispatcherFixture f;
+	MojObject none = f.Call("status", "{}")->Last();
+	MojInt64 count = -1;
+	EXPECT_TRUE(none.get("clientCount", count));
+	EXPECT_EQ(0, count);
+
+	f.WarmClient("account-2");
+	(void) f.dispatcher->GetOrCreateClient(StrObj("account-1"));
+	FakeMessagePtr msg = f.Call("status", "{\"ignored\":true}");
+	ASSERT_TRUE(msg->Ok());
+	MojObject status = msg->Last();
+	EXPECT_TRUE(status.get("clientCount", count));
+	EXPECT_EQ(2, count);
+	MojObject clients;
+	ASSERT_TRUE(status.get("clients", clients));
+	ASSERT_EQ(2u, clients.size());
+	MojObject first, second;
+	ASSERT_TRUE(clients.at(0, first) && clients.at(1, second));
+	EXPECT_EQ("account-1", StrOf(first, "accountId"));
+	EXPECT_EQ("account-2", StrOf(second, "accountId"));
+	MojInt64 state = -1;
+	EXPECT_TRUE(first.get("state", state));
+	EXPECT_EQ(EasClient::State_NeedsAccountInfo, state);
+	EXPECT_TRUE(second.get("state", state));
+	EXPECT_EQ(EasClient::State_Idle, state);
+	// Asking does not make clients.
+	EXPECT_EQ(2u, f.dispatcher->ClientCount());
+}
+
+// ---------------------------------------------------------------------------
+// accountCreated
+// ---------------------------------------------------------------------------
+
+TEST(EasDispatcherAccountTest, AccountCreatedWithATokenStartsTheHandshake)
+{
+	DispatcherFixture f;
+	FakeMessagePtr msg = f.Call("accountCreated",
+		"{\"accountId\":\"account-1\",\"server\":\"https://mail.example.invalid\","
+		"\"username\":\"jo@example.invalid\",\"accessToken\":\"token-a\",\"refreshToken\":\"refresh-a\","
+		"\"deviceId\":\"DEVICE1\",\"deviceType\":\"Phone\"}");
+	// Answered at once: the handshake runs after it.
+	EXPECT_EQ("{\"returnValue\":true}", ToJson(msg->Last()));
+	ASSERT_TRUE(f.HasClient());
+	EXPECT_EQ(1u, f.db->CallCount("GetAccount"));
+	EXPECT_EQ(0u, f.bus.Count("readCredentials"));
+
+	f.Settle();
+	MojRefCountedPtr<TestEasClient> client = f.Client();
+	EXPECT_EQ(EasClient::State_GettingOptions, client->GetState());
+	ASSERT_EQ(1u, client->options.size());
+	EXPECT_TRUE(client->options[0]->Waiting());
+	ASSERT_TRUE(client->GetAccount().get() != NULL);
+	EXPECT_EQ("https://mail.example.invalid", client->GetAccount()->GetServerUrl());
+	EXPECT_EQ("jo@example.invalid", client->GetAccount()->GetUsername());
+	EXPECT_EQ("token-a", client->GetAccount()->GetAccessToken());
+	EXPECT_EQ("refresh-a", client->GetAccount()->GetRefreshToken());
+	EXPECT_EQ("DEVICE1", client->GetAccount()->GetDeviceId());
+	EXPECT_EQ("Phone", client->GetAccount()->GetDeviceType());
+	EXPECT_EQ(1u, msg->Count());
+}
+
+// What the Accounts service sends on onCreate once the keystore has given
+// the token: the settings under config, the token under credentials.common.
+TEST(EasDispatcherAccountTest, AccountCreatedReadsConfigAndCredentials)
+{
+	const Seeded seeded = SeededBy(
+		"{\"accountId\":\"account-1\","
+		"\"config\":{\"server\":\"mail.example.invalid\",\"emailAddress\":\"jo@example.invalid\","
+		"\"domain\":\"CORP\",\"deviceId\":\"CONFIGDEVICE\",\"deviceType\":\"Tablet\"},"
+		"\"credentials\":{\"common\":{\"accessToken\":\"token-c\",\"refreshToken\":\"refresh-c\","
+		"\"expiry\":3600}}}");
+	EXPECT_EQ("mail.example.invalid", seeded.server);
+	// Without a user name the mail address is the user.
+	EXPECT_EQ("jo@example.invalid", seeded.username);
+	EXPECT_EQ("CORP", seeded.domain);
+	EXPECT_EQ("token-c", seeded.accessToken);
+	EXPECT_EQ("refresh-c", seeded.refreshToken);
+	EXPECT_EQ(3600, seeded.tokenExpiry);
+	EXPECT_EQ("CONFIGDEVICE", seeded.deviceId);
+	EXPECT_EQ("Tablet", seeded.deviceType);
+}
+
+TEST(EasDispatcherAccountTest, AccountCreatedTakesEveryNameAFieldGoesBy)
+{
+	const char* const serverKeys[] = { "serverUrl", "server", "url", "hostname" };
+	for (size_t i = 0; i < 4; ++i) {
+		const std::string key = serverKeys[i];
+		EXPECT_EQ("https://a.example.invalid", SeededBy(
+			"{\"accountId\":\"account-1\",\"accessToken\":\"t\",\"" + key + "\":\"https://a.example.invalid\"}").server) << key;
+		EXPECT_EQ("https://b.example.invalid", SeededBy(
+			"{\"accountId\":\"account-1\",\"accessToken\":\"t\",\"config\":{\"" + key + "\":\"https://b.example.invalid\"}}").server) << key;
+	}
+	EXPECT_EQ("jo", SeededBy("{\"accountId\":\"account-1\",\"accessToken\":\"t\",\"username\":\"jo\"}").username);
+	EXPECT_EQ("jo", SeededBy("{\"accountId\":\"account-1\",\"accessToken\":\"t\",\"user\":\"jo\"}").username);
+	EXPECT_EQ("jo", SeededBy("{\"accountId\":\"account-1\",\"accessToken\":\"t\",\"config\":{\"username\":\"jo\"}}").username);
+	EXPECT_EQ("jo", SeededBy("{\"accountId\":\"account-1\",\"accessToken\":\"t\",\"credentials\":{\"username\":\"jo\"}}").username);
+	EXPECT_EQ("jo@x", SeededBy("{\"accountId\":\"account-1\",\"accessToken\":\"t\",\"email\":\"jo@x\"}").username);
+	EXPECT_EQ("jo@x", SeededBy("{\"accountId\":\"account-1\",\"accessToken\":\"t\",\"config\":{\"email\":\"jo@x\"}}").username);
+	EXPECT_EQ("jo@x", SeededBy("{\"accountId\":\"account-1\",\"accessToken\":\"t\",\"emailAddress\":\"jo@x\"}").username);
+	// The user name wins over the address.
+	EXPECT_EQ("jo", SeededBy("{\"accountId\":\"account-1\",\"accessToken\":\"t\",\"email\":\"jo@x\",\"user\":\"jo\"}").username);
+	EXPECT_EQ("CORP", SeededBy("{\"accountId\":\"account-1\",\"accessToken\":\"t\",\"domain\":\"CORP\"}").domain);
+	EXPECT_EQ("t2", SeededBy("{\"accountId\":\"account-1\",\"config\":{\"accessToken\":\"t2\",\"refreshToken\":\"r2\"}}").accessToken);
+	EXPECT_EQ("r2", SeededBy("{\"accountId\":\"account-1\",\"config\":{\"accessToken\":\"t2\",\"refreshToken\":\"r2\"}}").refreshToken);
+	// What the payload says itself comes before config and credentials.
+	const Seeded both = SeededBy(
+		"{\"accountId\":\"account-1\",\"accessToken\":\"outer\",\"server\":\"outer.example.invalid\","
+		"\"config\":{\"accessToken\":\"inner\",\"server\":\"inner.example.invalid\"},"
+		"\"credentials\":{\"common\":{\"accessToken\":\"innermost\",\"expiry\":60}}}");
+	EXPECT_EQ("outer", both.accessToken);
+	EXPECT_EQ("outer.example.invalid", both.server);
+	EXPECT_EQ(60, both.tokenExpiry);
+}
+
+TEST(EasDispatcherAccountTest, AccountCreatedWithAPasswordSeedsWithoutAskingForAToken)
+{
+	const char* const payloads[] = {
+		"{\"accountId\":\"account-1\",\"server\":\"mail.example.invalid\",\"username\":\"jo\",\"password\":\"secret\"}",
+		"{\"accountId\":\"account-1\",\"server\":\"mail.example.invalid\",\"username\":\"jo\",\"credentials\":{\"password\":\"secret\"}}",
+		"{\"accountId\":\"account-1\",\"server\":\"mail.example.invalid\",\"username\":\"jo\",\"config\":{\"password\":\"secret\"}}"
+	};
+	for (size_t i = 0; i < 3; ++i) {
+		SCOPED_TRACE(payloads[i]);
+		const Seeded seeded = SeededBy(payloads[i]);
+		EXPECT_EQ("secret", seeded.password);
+		EXPECT_EQ("", seeded.accessToken);
+		EXPECT_EQ("mail.example.invalid", seeded.server);
+	}
+}
+
+// Modern auth is Exchange Online; nobody asked the user for a server.
+TEST(EasDispatcherAccountTest, WithoutAServerTheAccountIsOnExchangeOnline)
+{
+	EXPECT_EQ("https://outlook.office365.com",
+			  SeededBy("{\"accountId\":\"account-1\",\"accessToken\":\"t\"}").server);
+	EXPECT_EQ("https://outlook.office365.com",
+			  SeededBy("{\"accountId\":\"account-1\",\"username\":\"jo\",\"password\":\"secret\"}").server);
+}
+
+// EAS wants a DeviceId on every request: at most 32 letters and digits, and
+// the same one for the account every time, or the server sees a new device.
+TEST(EasDispatcherAccountTest, TheDeviceIdIsMadeFromTheAccountId)
+{
+	const Seeded seeded = SeededBy("{\"accountId\":\"account-1\",\"accessToken\":\"t\"}");
+	EXPECT_EQ("LUNEOSACCOUNT1", seeded.deviceId);
+	EXPECT_EQ("LuneOS", seeded.deviceType);
+
+	const std::string payload =
+		"{\"accountId\":\"++Jx/e+3_bQ9zzzzzzzzzzzzzzzzzzzzzzzzzzzz\",\"accessToken\":\"t\"}";
+	std::string ids[2];
+	for (int i = 0; i < 2; ++i) {
+		DispatcherFixture f;
+		EXPECT_TRUE(f.Call("accountCreated", payload)->Ok());
+		f.Settle();
+		MojRefCountedPtr<TestEasClient> client = f.Client("++Jx/e+3_bQ9zzzzzzzzzzzzzzzzzzzzzzzzzzzz");
+		ASSERT_TRUE(client->GetAccount().get() != NULL);
+		ids[i] = client->GetAccount()->GetDeviceId();
+	}
+	EXPECT_EQ("LUNEOSJXE3BQ9ZZZZZZZZZZZZZZZZZZZ", ids[0]);
+	EXPECT_EQ(32u, ids[0].size());
+	EXPECT_EQ(ids[0], ids[1]);
+}
+
+// The usual onCreate carries no token: it is in the Accounts keystore.
+TEST(EasDispatcherAccountTest, AccountCreatedWithoutATokenAsksTheAccountsService)
+{
+	DispatcherFixture f;
+	FakeMessagePtr msg = f.Call("accountCreated",
+		"{\"accountId\":\"account-1\",\"config\":{\"server\":\"mail.example.invalid\",\"username\":\"jo\"}}");
+	EXPECT_EQ("{\"returnValue\":true}", ToJson(msg->Last()));
+	ASSERT_EQ(1u, f.bus.Count("readCredentials"));
+	EXPECT_EQ("account-1", StrOf(f.bus.Call("readCredentials")->payload, "accountId"));
+	EXPECT_EQ(0u, f.db->CallCount("GetAccount"));
+
+	f.bus.Call("readCredentials")->Reply(kReadCredentialsReply);
+	f.Settle();
+	MojRefCountedPtr<TestEasClient> client = f.Client();
+	EXPECT_EQ(EasClient::State_GettingOptions, client->GetState());
+	ASSERT_TRUE(client->GetAccount().get() != NULL);
+	EXPECT_EQ("keystore-token", client->GetAccount()->GetAccessToken());
+	EXPECT_EQ("mail.example.invalid", client->GetAccount()->GetServerUrl());
+	EXPECT_EQ("jo", client->GetAccount()->GetUsername());
+}
+
+// A field of the wrong type is a field that is not there: a null token must
+// not be sent to the server as the token "null".
+TEST(EasDispatcherAccountTest, AFieldOfTheWrongTypeIsNotThere)
+{
+	DispatcherFixture f;
+	FakeMessagePtr msg = f.Call("accountCreated",
+		"{\"accountId\":\"account-1\",\"accessToken\":null,\"refreshToken\":17,\"password\":false,"
+		"\"server\":17,\"username\":{\"name\":\"jo\"},\"domain\":[\"CORP\"],\"deviceId\":12345,"
+		"\"deviceType\":null,\"config\":\"none\",\"credentials\":[1,2]}");
+	EXPECT_TRUE(msg->Ok());
+	// No token and no password: the keystore is asked.
+	ASSERT_EQ(1u, f.bus.Count("readCredentials"));
+	f.bus.Call("readCredentials")->Reply(kReadCredentialsReply);
+	f.Settle();
+	MojRefCountedPtr<TestEasClient> client = f.Client();
+	ASSERT_TRUE(client->GetAccount().get() != NULL);
+	EXPECT_EQ("keystore-token", client->GetAccount()->GetAccessToken());
+	EXPECT_EQ("", client->GetAccount()->GetRefreshToken());
+	EXPECT_EQ("", client->GetAccount()->GetPassword());
+	EXPECT_EQ("https://outlook.office365.com", client->GetAccount()->GetServerUrl());
+	EXPECT_EQ("", client->GetAccount()->GetUsername());
+	EXPECT_EQ("", client->GetAccount()->GetDomain());
+	EXPECT_EQ("LUNEOSACCOUNT1", client->GetAccount()->GetDeviceId());
+	EXPECT_EQ("LuneOS", client->GetAccount()->GetDeviceType());
+}
+
+// ---------------------------------------------------------------------------
+// accountUpdated
+// ---------------------------------------------------------------------------
+
+// The token bridge calls this with each new token, and once when it starts.
+TEST(EasDispatcherAccountTest, AccountUpdatedPutsTheNewTokenInTheOneRecord)
+{
+	const char* const payloads[] = {
+		"{\"accountId\":\"account-1\",\"accessToken\":\"token-new\",\"refreshToken\":\"refresh-new\"}",
+		"{\"accountId\":\"account-1\",\"config\":{\"accessToken\":\"token-new\",\"refreshToken\":\"refresh-new\"}}",
+		("{\"accountId\":\"account-1\",\"credentials\":{\"common\":{\"accessToken\":\"token-new\","
+		 "\"refreshToken\":\"refresh-new\",\"expiry\":7200}}}")
+	};
+	for (size_t i = 0; i < 3; ++i) {
+		SCOPED_TRACE(payloads[i]);
+		DispatcherFixture f;
+		f.StoreAccount();
+		f.StoreFolder("account-1", "5", "Inbox", EasFolderType::DefaultInbox);
+
+		FakeMessagePtr msg = f.Call("accountUpdated", payloads[i]);
+		EXPECT_EQ("{\"returnValue\":true}", ToJson(msg->Last()));
+		EXPECT_EQ(0u, f.bus.Count("readCredentials"));
+		f.Settle();
+
+		ASSERT_EQ(1u, f.AccountRows().size());
+		EXPECT_EQ("token-new", StrOf(f.AccountRows()[0], "accessToken"));
+		EXPECT_EQ("refresh-new", StrOf(f.AccountRows()[0], "refreshToken"));
+		MojInt64 expiry = -1;
+		(void) f.AccountRows()[0].get("tokenExpiry", expiry);
+		EXPECT_EQ(i == 2 ? 7200 : 0, expiry);
+		// Everything else is as it was stored: no new handshake, and the sync
+		// goes on with the new token.
+		MojRefCountedPtr<TestEasClient> client = f.Client();
+		EXPECT_EQ(0u, client->options.size() + client->provisions.size() + client->folderSyncs.size());
+		EXPECT_EQ("https://eas.example.invalid", client->GetAccount()->GetServerUrl());
+		EXPECT_EQ("policy-9", client->GetAccount()->GetPolicyKey());
+		EXPECT_EQ("token-new", client->GetAccount()->GetAccessToken());
+		EXPECT_EQ(EasClient::State_Syncing, client->GetState());
+		EXPECT_EQ(1u, client->syncs.size());
+	}
+}
+
+TEST(EasDispatcherAccountTest, AccountUpdatedWithoutATokenAsksTheAccountsService)
+{
+	const char* const payloads[] = {
+		"{\"accountId\":\"account-1\"}",
+		"{\"accountId\":\"account-1\",\"accessToken\":\"\"}",
+		// null is no token; taken as text it would replace a good one.
+		"{\"accountId\":\"account-1\",\"accessToken\":null}",
+		"{\"accountId\":\"account-1\",\"credentials\":{\"common\":{\"accessToken\":17}}}",
+		"{\"accountId\":\"account-1\",\"config\":[],\"credentials\":\"none\"}"
+	};
+	for (size_t i = 0; i < sizeof(payloads) / sizeof(payloads[0]); ++i) {
+		SCOPED_TRACE(payloads[i]);
+		DispatcherFixture f;
+		f.StoreAccount();
+		FakeMessagePtr msg = f.Call("accountUpdated", payloads[i]);
+		EXPECT_EQ("{\"returnValue\":true}", ToJson(msg->Last()));
+		ASSERT_EQ(1u, f.bus.Count("readCredentials"));
+		f.Settle();
+		// Nothing is touched before the keystore has answered.
+		EXPECT_EQ("stored-token", StrOf(f.AccountRows()[0], "accessToken"));
+
+		f.bus.Call("readCredentials")->Reply(kReadCredentialsReply);
+		f.Settle();
+		ASSERT_EQ(1u, f.AccountRows().size());
+		EXPECT_EQ("keystore-token", StrOf(f.AccountRows()[0], "accessToken"));
+	}
+}
+
+// ---------------------------------------------------------------------------
+// accountEnabled, accountDeleted
+// ---------------------------------------------------------------------------
+
+// Enabling and disabling is not implemented: the call is answered, and the
+// account's client is there afterwards.
+TEST(EasDispatcherAccountTest, AccountEnabledAnswersAndStartsNothing)
+{
+	const char* const payloads[] = {
+		"{\"accountId\":\"account-1\"}", "{\"accountId\":\"account-1\",\"enabled\":false}",
+		"{\"accountId\":\"account-1\",\"enabled\":true}", "{\"accountId\":\"account-1\",\"enabled\":\"no\"}"
+	};
+	for (size_t i = 0; i < 4; ++i) {
+		SCOPED_TRACE(payloads[i]);
+		DispatcherFixture f;
+		EXPECT_EQ("{\"returnValue\":true}", ToJson(f.Call("accountEnabled", payloads[i])->Last()));
+		EXPECT_EQ(1u, f.dispatcher->ClientCount());
+		EXPECT_EQ(EasClient::State_NeedsAccountInfo, f.Client()->GetState());
+		EXPECT_TRUE(f.db->Calls().empty());
+		EXPECT_TRUE(f.bus.Calls().empty());
+	}
+}
+
+TEST(EasDispatcherAccountTest, AccountDeletedRemovesTheAccountsDataAndStopsItsPush)
+{
+	DispatcherFixture f;
+	f.StoreAccount("account-1");
+	f.StoreFolder("account-1", "5", "Inbox", EasFolderType::DefaultInbox);
+	f.StoreAccount("account-2");
+	f.StoreFolder("account-2", "5", "Inbox", EasFolderType::DefaultInbox);
+
+	// The account is in use: its push is running.
+	MojRefCountedPtr<TestEasClient> client = f.WarmClient("account-1");
+	client->GetAccount()->SetSyncFrequency(0);
+	client->StartPing();
+	f.Settle();
+	ASSERT_TRUE(client->PingActive());
+	ASSERT_EQ(1u, client->pings.size());
+
+	FakeMessagePtr msg = f.Call("accountDeleted", "{\"accountId\":\"account-1\"}");
+	EXPECT_EQ("{\"returnValue\":true}", ToJson(msg->Last()));
+	EXPECT_FALSE(client->PingActive());
+	f.Settle();
+
+	ASSERT_EQ(1u, f.AccountRows().size());
+	EXPECT_EQ("account-2", StrOf(f.AccountRows()[0], "accountId"));
+	ASSERT_EQ(1u, f.db->Rows(kFolderKind).size());
+	EXPECT_EQ("account-2", StrOf(f.db->Rows(kFolderKind)[0], "accountId"));
+	// The client stays until the service stops: its deletes were still out
+	// when the method returned.
+	EXPECT_EQ(1u, f.dispatcher->ClientCount());
+	EXPECT_EQ(0u, f.db->DoubleConnects());
+}
+
+// Deleted twice (the Accounts service repeats a callback that timed out), and
+// an account the service never had a client for.
+TEST(EasDispatcherAccountTest, AccountDeletedTwiceAndForAnUnknownAccount)
+{
+	DispatcherFixture f;
+	f.StoreAccount("account-1");
+	EXPECT_TRUE(f.Call("accountDeleted", "{\"accountId\":\"account-1\"}")->Ok());
+	EXPECT_TRUE(f.Call("accountDeleted", "{\"accountId\":\"account-1\"}")->Ok());
+	EXPECT_TRUE(f.Call("accountDeleted", "{\"accountId\":\"account-7\"}")->Ok());
+	f.Settle();
+	EXPECT_TRUE(f.AccountRows().empty());
+	EXPECT_EQ(0u, f.db->DoubleConnects());
+	EXPECT_EQ(2u, f.dispatcher->ClientCount());
+}
+
+// ---------------------------------------------------------------------------
+// syncAccount, syncFolder
+// ---------------------------------------------------------------------------
+
+// The first call after the service has started: the client is made, loads
+// its account and folders, and syncs.
+TEST(EasDispatcherSyncTest, SyncAccountOnAFreshServiceLoadsTheAccountAndSyncs)
+{
+	DispatcherFixture f;
+	f.StoreAccount();
+	f.StoreFolder("account-1", "5", "Inbox", EasFolderType::DefaultInbox);
+	f.StoreFolder("account-1", "8", "Calendar", EasFolderType::DefaultCalendar);
+
+	FakeMessagePtr msg = f.Call("syncAccount", "{\"accountId\":\"account-1\"}");
+	EXPECT_EQ("{\"returnValue\":true}", ToJson(msg->Last()));
+	EXPECT_EQ(1u, f.db->CallCount("GetAccount"));
+	f.Settle();
+
+	MojRefCountedPtr<TestEasClient> client = f.Client();
+	EXPECT_EQ(EasClient::State_Syncing, client->GetState());
+	ASSERT_EQ(2u, client->syncs.size());
+	EXPECT_EQ("5", client->syncs[0]->LastRequest().collectionId);
+	EXPECT_EQ("8", client->syncs[1]->LastRequest().collectionId);
+	EXPECT_EQ(1u, msg->Count());
+}
+
+TEST(EasDispatcherSyncTest, SyncAccountOnARunningClientSyncsItsFolders)
+{
+	DispatcherFixture f;
+	MojRefCountedPtr<TestEasClient> client = f.WarmClient();
+	EasFolder inbox;
+	inbox.SetId(f.StoreFolder("account-1", "5", "Inbox", EasFolderType::DefaultInbox));
+	inbox.SetServerId("5");
+	inbox.SetType(EasFolderType::DefaultInbox);
+	inbox.SetSyncKey("K1");
+	client->AddFolder(inbox);
+
+	EXPECT_TRUE(f.Call("syncAccount", "{\"accountId\":\"account-1\",\"force\":true}")->Ok());
+	f.Settle();
+	EXPECT_EQ(EasClient::State_Syncing, client->GetState());
+	ASSERT_EQ(1u, client->syncs.size());
+	// A second request while the first runs adds nothing.
+	EXPECT_TRUE(f.Call("syncAccount", "{\"accountId\":\"account-1\"}")->Ok());
+	f.Settle();
+	EXPECT_EQ(1u, client->syncs.size());
+}
+
+TEST(EasDispatcherSyncTest, SyncFolderSyncsTheFolderNamed)
+{
+	DispatcherFixture f;
+	MojRefCountedPtr<TestEasClient> client = f.WarmClient();
+	const char* const serverIds[] = { "5", "8" };
+	MojObject ids[2];
+	for (int i = 0; i < 2; ++i) {
+		EasFolder folder;
+		ids[i] = f.StoreFolder("account-1", serverIds[i], i == 0 ? "Inbox" : "Calendar",
+							   i == 0 ? EasFolderType::DefaultInbox : EasFolderType::DefaultCalendar);
+		folder.SetId(ids[i]);
+		folder.SetServerId(serverIds[i]);
+		folder.SetType(i == 0 ? EasFolderType::DefaultInbox : EasFolderType::DefaultCalendar);
+		folder.SetSyncKey("K1");
+		client->AddFolder(folder);
+	}
+
+	MojObject payload;
+	(void) payload.putString("accountId", "account-1");
+	(void) payload.put("folderId", ids[1]);
+	FakeMessagePtr msg = f.Call("syncFolder", ToJson(payload));
+	EXPECT_EQ("{\"returnValue\":true}", ToJson(msg->Last()));
+	f.Settle();
+	ASSERT_EQ(1u, client->syncs.size());
+	EXPECT_EQ("8", client->syncs[0]->LastRequest().collectionId);
+	EXPECT_EQ("K1", client->syncs[0]->Request(0).syncKey);
+
+	// With reset the folder starts over from sync key 0.
+	(void) payload.put("folderId", ids[0]);
+	(void) payload.putBool("reset", true);
+	EXPECT_TRUE(f.Call("syncFolder", ToJson(payload))->Ok());
+	f.Settle();
+	ASSERT_EQ(2u, client->syncs.size());
+	EXPECT_EQ("5", client->syncs[1]->Request(0).collectionId);
+	EXPECT_EQ("0", client->syncs[1]->Request(0).syncKey);
+}
+
+// db8 reads a boolean leniently: "true" and 1 reset as true does.
+TEST(EasDispatcherSyncTest, SyncFolderResetsOnlyWhenResetSaysSo)
+{
+	const char* const resets[] = { "false", "null", "{}", "0", "\"\"", "[]", "\"true\"", "1" };
+	for (size_t i = 0; i < sizeof(resets) / sizeof(resets[0]); ++i) {
+		SCOPED_TRACE(resets[i]);
+		DispatcherFixture f;
+		MojRefCountedPtr<TestEasClient> client = f.WarmClient();
+		EasFolder inbox;
+		inbox.SetId(f.StoreFolder("account-1", "5", "Inbox", EasFolderType::DefaultInbox));
+		inbox.SetServerId("5");
+		inbox.SetType(EasFolderType::DefaultInbox);
+		inbox.SetSyncKey("K1");
+		client->AddFolder(inbox);
+
+		EXPECT_TRUE(f.Call("syncFolder", std::string("{\"accountId\":\"account-1\",\"folderId\":\"5\",\"reset\":")
+										 + resets[i] + "}")->Ok());
+		f.Settle();
+		ASSERT_EQ(1u, client->syncs.size());
+		EXPECT_EQ(i < 6 ? "K1" : "0", client->syncs[0]->Request(0).syncKey);
+	}
+}
+
+TEST(EasDispatcherSyncTest, SyncFolderWithoutAFolderIsRefused)
+{
+	DispatcherFixture f;
+	FakeMessagePtr msg = f.Call("syncFolder", "{\"accountId\":\"account-1\",\"reset\":true}");
+	EXPECT_TRUE(msg->Failed());
+	EXPECT_EQ(MojErrInvalidArg, msg->ErrorCode());
+	EXPECT_EQ("Missing folderId", msg->ErrorText());
+	EXPECT_EQ(0u, f.dispatcher->ClientCount());
+
+	// A folder the account does not have: answered, nothing synced.
+	MojRefCountedPtr<TestEasClient> client = f.WarmClient();
+	EXPECT_TRUE(f.Call("syncFolder", "{\"accountId\":\"account-1\",\"folderId\":\"no-such-folder\"}")->Ok());
+	EXPECT_TRUE(f.Call("syncFolder", "{\"accountId\":\"account-1\",\"folderId\":null}")->Ok());
+	f.Settle();
+	EXPECT_EQ(0u, client->syncs.size());
+}
+
+// ---------------------------------------------------------------------------
+// createBridgeAccount
+// ---------------------------------------------------------------------------
+
+namespace {
+
+const char* const kBridge =
+	"{\"username\":\"jo@example.invalid\",\"accessToken\":\"bridge-token\",\"server\":\"https://mail.example.invalid\"}";
+
+} // namespace
+
+// The token bridge may not call the Accounts service's createAccount; this
+// service may, and does it for the bridge.
+TEST(EasDispatcherBridgeTest, CreateBridgeAccountAsksTheAccountsServiceForAnAccount)
+{
+	DispatcherFixture f;
+	FakeMessagePtr msg = f.Call("createBridgeAccount", kBridge);
+	EXPECT_EQ(MojErrNone, msg->handlerErr);
+	// The answer waits for the Accounts service.
+	EXPECT_EQ(0u, msg->Count());
+	EXPECT_TRUE(f.dispatcher->CreatePending());
+
+	ASSERT_EQ(1u, f.service.Requests().size());
+	const FakeLunaService::Sent sent = f.service.Request("createAccount");
+	EXPECT_EQ("com.palm.service.accounts", sent.service);
+	EXPECT_EQ("{\"capabilityProviders\":[{\"id\":\"com.palm.eas.mail\"}],"
+			  "\"config\":{\"server\":\"https://mail.example.invalid\",\"username\":\"jo@example.invalid\"},"
+			  "\"credentials\":{\"common\":{\"accessToken\":\"bridge-token\"}},"
+			  "\"templateId\":\"com.palm.eas\",\"username\":\"jo@example.invalid\"}",
+			  ToJson(sent.payload));
+}
+
+// The first sync starts here, with the token the bridge gave: the Accounts
+// service's own onCreate callback does not reach this service.
+TEST(EasDispatcherBridgeTest, TheNewAccountIsSeededAndTheCallerGetsItsId)
+{
+	DispatcherFixture f;
+	FakeMessagePtr msg = f.Call("createBridgeAccount", kBridge);
+	f.service.Reply("createAccount", 0, "{\"returnValue\":true,\"result\":{\"_id\":\"++New/acc_1\"}}");
+
+	EXPECT_EQ("{\"accountId\":\"++New/acc_1\",\"returnValue\":true}", ToJson(msg->Last()));
+	EXPECT_EQ(1u, msg->Count());
+	EXPECT_FALSE(f.dispatcher->CreatePending());
+	ASSERT_TRUE(f.HasClient("++New/acc_1"));
+	f.Settle();
+	MojRefCountedPtr<TestEasClient> client = f.Client("++New/acc_1");
+	EXPECT_EQ(EasClient::State_GettingOptions, client->GetState());
+	ASSERT_TRUE(client->GetAccount().get() != NULL);
+	EXPECT_EQ("https://mail.example.invalid", client->GetAccount()->GetServerUrl());
+	EXPECT_EQ("jo@example.invalid", client->GetAccount()->GetUsername());
+	EXPECT_EQ("bridge-token", client->GetAccount()->GetAccessToken());
+	EXPECT_EQ("LUNEOSNEWACC1", client->GetAccount()->GetDeviceId());
+	EXPECT_EQ("LuneOS", client->GetAccount()->GetDeviceType());
+	EXPECT_EQ(0u, f.bus.Count("readCredentials"));
+}
+
+TEST(EasDispatcherBridgeTest, CreateBridgeAccountTakesBothNamesOfItsFieldsAndDefaultsTheServer)
+{
+	DispatcherFixture f;
+	FakeMessagePtr msg = f.Call("createBridgeAccount",
+		"{\"user\":\"jo@example.invalid\",\"accessToken\":\"bridge-token\",\"serverUrl\":\"https://b.example.invalid\"}");
+	MojObject config;
+	ASSERT_TRUE(f.service.Request("createAccount").payload.get("config", config));
+	EXPECT_EQ("https://b.example.invalid", StrOf(config, "server"));
+	EXPECT_EQ("jo@example.invalid", StrOf(config, "username"));
+	EXPECT_EQ("jo@example.invalid", StrOf(f.service.Request("createAccount").payload, "username"));
+	f.service.Reply("createAccount", 0, "{\"returnValue\":true,\"result\":{\"_id\":\"acc-1\"}}");
+	EXPECT_TRUE(msg->Ok());
+
+	FakeMessagePtr second = f.Call("createBridgeAccount",
+		"{\"username\":\"jo@example.invalid\",\"accessToken\":\"bridge-token\"}");
+	ASSERT_TRUE(f.service.Request("createAccount", 1).payload.get("config", config));
+	EXPECT_EQ("https://outlook.office365.com", StrOf(config, "server"));
+	f.service.Reply("createAccount", 1, "{\"returnValue\":true,\"result\":{\"_id\":\"acc-2\"}}");
+	f.Settle();
+	EXPECT_EQ("https://outlook.office365.com", f.Client("acc-2")->GetAccount()->GetServerUrl());
+}
+
+TEST(EasDispatcherBridgeTest, CreateBridgeAccountNeedsAUserAndAToken)
+{
+	const char* const payloads[] = {
+		"{\"username\":\"jo@example.invalid\"}",
+		"{\"accessToken\":\"bridge-token\"}",
+		"{\"username\":\"\",\"accessToken\":\"bridge-token\"}",
+		"{\"username\":\"jo@example.invalid\",\"accessToken\":\"\"}",
+		"{\"username\":\"jo@example.invalid\",\"accessToken\":null}",
+		"{\"username\":17,\"accessToken\":\"bridge-token\"}",
+		"{\"username\":\"jo@example.invalid\",\"accessToken\":{\"token\":\"bridge-token\"}}"
+	};
+	for (size_t i = 0; i < sizeof(payloads) / sizeof(payloads[0]); ++i) {
+		SCOPED_TRACE(payloads[i]);
+		DispatcherFixture f;
+		FakeMessagePtr msg = f.Call("createBridgeAccount", payloads[i]);
+		EXPECT_TRUE(msg->Failed());
+		EXPECT_EQ(MojErrInvalidArg, msg->ErrorCode());
+		EXPECT_EQ("username and accessToken are required", msg->ErrorText());
+		EXPECT_TRUE(f.service.Requests().empty());
+		EXPECT_FALSE(f.dispatcher->CreatePending());
+	}
+}
+
+TEST(EasDispatcherBridgeTest, OneAccountIsCreatedAtATime)
+{
+	DispatcherFixture f;
+	FakeMessagePtr first = f.Call("createBridgeAccount", kBridge);
+	FakeMessagePtr second = f.Call("createBridgeAccount", kBridge);
+	EXPECT_TRUE(second->Failed());
+	EXPECT_EQ(MojErrInternal, second->ErrorCode());
+	EXPECT_EQ("Another account creation is in progress", second->ErrorText());
+	EXPECT_EQ(1u, f.service.Requests().size());
+	EXPECT_EQ(0u, first->Count());
+
+	// The first one is not disturbed, and after it the next is taken.
+	f.service.Reply("createAccount", 0, "{\"returnValue\":true,\"result\":{\"_id\":\"acc-1\"}}");
+	EXPECT_TRUE(first->Ok());
+	EXPECT_EQ(1u, second->Count());
+	FakeMessagePtr third = f.Call("createBridgeAccount", kBridge);
+	EXPECT_EQ(0u, third->Count());
+	EXPECT_EQ(2u, f.service.Requests().size());
+	EXPECT_EQ(0u, f.service.Requests()[0].cancelled ? 1u : 0u);
+}
+
+// What the Accounts service refuses (an account that exists already) goes
+// back to the caller in its words, and nothing is started.
+TEST(EasDispatcherBridgeTest, ARefusalOfTheAccountsServiceGoesBackToTheCaller)
+{
+	DispatcherFixture f;
+	FakeMessagePtr msg = f.Call("createBridgeAccount", kBridge);
+	f.service.Reply("createAccount", 0,
+					"{\"returnValue\":false,\"errorCode\":-3963,\"errorText\":\"DUPLICATE_ACCOUNT\"}");
+	ASSERT_EQ(1u, msg->Count());
+	EXPECT_TRUE(msg->Failed());
+	EXPECT_EQ(-3963, msg->ErrorCode());
+	EXPECT_NE(std::string::npos, msg->ErrorText().find("DUPLICATE_ACCOUNT")) << msg->ErrorText();
+	EXPECT_EQ(0u, f.dispatcher->ClientCount());
+	EXPECT_FALSE(f.dispatcher->CreatePending());
+
+	// A failure without a code of its own.
+	FakeMessagePtr again = f.Call("createBridgeAccount", kBridge);
+	f.service.Reply("createAccount", 1, "{\"returnValue\":false}");
+	EXPECT_TRUE(again->Failed());
+	EXPECT_EQ(MojErrUnknown, again->ErrorCode());
+	EXPECT_EQ(0u, f.dispatcher->ClientCount());
+}
+
+// An answer that names no account: there is nothing to sync.
+TEST(EasDispatcherBridgeTest, AnAnswerWithoutAnAccountIdStartsNoClient)
+{
+	const char* const replies[] = {
+		"{\"returnValue\":true}", "{\"returnValue\":true,\"result\":{}}",
+		"{\"returnValue\":true,\"result\":\"created\"}", "{\"returnValue\":true,\"result\":[]}"
+	};
+	for (size_t i = 0; i < sizeof(replies) / sizeof(replies[0]); ++i) {
+		SCOPED_TRACE(replies[i]);
+		DispatcherFixture f;
+		FakeMessagePtr msg = f.Call("createBridgeAccount", kBridge);
+		f.service.Reply("createAccount", 0, replies[i]);
+		ASSERT_EQ(1u, msg->Count());
+		EXPECT_EQ(0u, f.dispatcher->ClientCount());
+		EXPECT_FALSE(f.dispatcher->CreatePending());
+		// The next one starts clean.
+		FakeMessagePtr next = f.Call("createBridgeAccount", kBridge);
+		EXPECT_EQ(0u, next->Count());
+		EXPECT_EQ(2u, f.service.Requests().size());
+	}
+}
+
+// When the request cannot be made or sent the caller is told, and the next
+// createBridgeAccount is not refused as "in progress" for ever.
+TEST(EasDispatcherBridgeTest, ARequestThatCannotBeSentFailsTheCallAndFreesTheNext)
+{
+	for (int how = 0; how < 2; ++how) {
+		SCOPED_TRACE(how);
+		DispatcherFixture f;
+		if (how == 0) {
+			f.service.FailNextCreate();
+		} else {
+			f.service.FailNextSend();
+		}
+		FakeMessagePtr msg = f.Call("createBridgeAccount", kBridge);
+		ASSERT_EQ(1u, msg->Count());
+		EXPECT_TRUE(msg->Failed());
+		EXPECT_EQ(MojErrInternal, msg->ErrorCode());
+		EXPECT_EQ("Failed to issue createAccount", msg->ErrorText());
+		EXPECT_FALSE(f.dispatcher->CreatePending());
+
+		FakeMessagePtr next = f.Call("createBridgeAccount", kBridge);
+		EXPECT_EQ(0u, next->Count());
+		EXPECT_EQ(1u, f.service.Count("createAccount"));
+		f.service.Reply("createAccount", 0, "{\"returnValue\":true,\"result\":{\"_id\":\"acc-1\"}}");
+		EXPECT_TRUE(next->Ok());
+	}
+}
+
+// The caller that went away before the Accounts service answered: the
+// dispatcher still takes the answer.
+TEST(EasDispatcherBridgeTest, TheAccountIsSeededEvenWhenTheCallerIsGone)
+{
+	DispatcherFixture f;
+	f.Call("createBridgeAccount", kBridge).reset();
+	f.service.Reply("createAccount", 0, "{\"returnValue\":true,\"result\":{\"_id\":\"acc-1\"}}");
+	EXPECT_TRUE(f.HasClient("acc-1"));
+	EXPECT_FALSE(f.dispatcher->CreatePending());
+}

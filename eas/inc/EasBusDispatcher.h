@@ -78,6 +78,13 @@ public:
 protected:
     static MojLogger s_log;
 
+    // What GetOrCreateClient() makes for an account it has no client for yet,
+    // and the directory downloadAttachment writes under. Virtual so that the
+    // unit tests can hand out a client that talks to no server, and write
+    // where the build user may.
+    virtual MojRefCountedPtr<EasClient> CreateClient(const MojObject& accountId);
+    virtual std::string AttachmentRoot() const;
+
     // Luna bus method handlers
     MojErr AccountCreated(MojServiceMessage* msg, MojObject& payload);
     MojErr AccountDeleted(MojServiceMessage* msg, MojObject& payload);

@@ -42,15 +42,36 @@ MojLogger EasBusDispatcher::s_log("com.palm.eas.dispatcher");
 namespace {
 
 // Pull a non-empty string field out of a MojObject (returns false if absent/empty).
+// Only a string counts: MojObject::get(key, MojString&) turns any other type
+// into its text, and a null accessToken would be sent as the token "null".
 bool GetStr(const MojObject& obj, const MojChar* key, std::string& out)
 {
+    MojObject value;
+    if (!obj.get(key, value) || value.type() != MojObject::TypeString) {
+        return false;
+    }
     MojString s;
-    bool found = false;
-    if (obj.get(key, s, found) == MojErrNone && found && s.length() > 0) {
+    if (value.stringValue(s) == MojErrNone && s.length() > 0) {
         out = s.data();
         return true;
     }
     return false;
+}
+
+// The account a call is for. Account ids are strings; anything else (null, a
+// number, an object) is a missing id and must not make a client.
+bool GetAccountId(const MojObject& payload, MojObject& accountId)
+{
+    MojObject value;
+    if (!payload.get("accountId", value) || value.type() != MojObject::TypeString) {
+        return false;
+    }
+    MojString s;
+    if (value.stringValue(s) != MojErrNone || s.empty()) {
+        return false;
+    }
+    accountId = value;
+    return true;
 }
 
 // Collect message ids from a payload into a vector<MojObject>. Accepts an array
@@ -223,11 +244,16 @@ MojRefCountedPtr<EasClient> EasBusDispatcher::GetOrCreateClient(const MojObject&
     }
 
     // Create new client for this account
-    MojRefCountedPtr<EasClient> client(
-        new EasClient(&m_service, this, accountId, m_dbInterface));
+    MojRefCountedPtr<EasClient> client = CreateClient(accountId);
 
     m_clients[accountId] = client;
     return client;
+}
+
+MojRefCountedPtr<EasClient> EasBusDispatcher::CreateClient(const MojObject& accountId)
+{
+    return MojRefCountedPtr<EasClient>(
+        new EasClient(&m_service, this, accountId, m_dbInterface));
 }
 
 void EasBusDispatcher::RemoveClient(const MojObject& accountId)
@@ -242,7 +268,7 @@ MojErr EasBusDispatcher::AccountCreated(MojServiceMessage* msg, MojObject& paylo
     MojLogInfo(m_log, "AccountCreated called");
 
     MojObject accountId;
-    if (!payload.get("accountId", accountId)) {
+    if (!GetAccountId(payload, accountId)) {
         MojLogError(m_log, "AccountCreated: no accountId in payload");
         msg->replyError(MojErrInvalidArg, "Missing accountId");
         return MojErrNone;
@@ -403,14 +429,20 @@ MojErr EasBusDispatcher::CreateBridgeAccount(MojServiceMessage* msg, MojObject& 
     m_pendingServer = server;
     m_pendingUsername = username;
     m_pendingToken = accessToken;
-    try {
-        MojRefCountedPtr<MojServiceRequest> req;
-        MojErr err = m_service.createRequest(req);
-        MojErrCheck(err);
+    MojRefCountedPtr<MojServiceRequest> req;
+    MojErr err = m_service.createRequest(req);
+    if (err == MojErrNone) {
         err = req->send(m_createAccountSlot, "com.palm.service.accounts", "createAccount", caPayload, 1);
-        MojErrCheck(err);
-    } catch (...) {
+    }
+    if (err != MojErrNone) {
+        // Not sent: there will be no answer to wait for. (Left pending, every
+        // later createBridgeAccount was refused as "in progress".)
+        MojLogError(m_log, "CreateBridgeAccount: createAccount could not be sent (%d)", (int)err);
+        m_createAccountSlot.cancel();
         m_pendingCreateMsg.reset();
+        m_pendingServer.clear();
+        m_pendingUsername.clear();
+        m_pendingToken.clear();
         msg->replyError(MojErrInternal, "Failed to issue createAccount");
     }
     return MojErrNone;
@@ -487,7 +519,7 @@ MojErr EasBusDispatcher::AccountDeleted(MojServiceMessage* msg, MojObject& paylo
     MojLogInfo(m_log, "AccountDeleted called");
 
     MojObject accountId;
-    if (!payload.get("accountId", accountId)) {
+    if (!GetAccountId(payload, accountId)) {
         msg->replyError(MojErrInvalidArg, "Missing accountId");
         return MojErrNone;
     }
@@ -515,7 +547,7 @@ MojErr EasBusDispatcher::AccountUpdated(MojServiceMessage* msg, MojObject& paylo
     MojLogInfo(m_log, "AccountUpdated called");
 
     MojObject accountId;
-    if (!payload.get("accountId", accountId)) {
+    if (!GetAccountId(payload, accountId)) {
         msg->replyError(MojErrInvalidArg, "Missing accountId");
         return MojErrNone;
     }
@@ -573,7 +605,7 @@ MojErr EasBusDispatcher::AccountEnabled(MojServiceMessage* msg, MojObject& paylo
     MojLogInfo(m_log, "AccountEnabled called");
 
     MojObject accountId;
-    if (!payload.get("accountId", accountId)) {
+    if (!GetAccountId(payload, accountId)) {
         msg->replyError(MojErrInvalidArg, "Missing accountId");
         return MojErrNone;
     }
@@ -597,7 +629,7 @@ MojErr EasBusDispatcher::SyncAccount(MojServiceMessage* msg, MojObject& payload)
     MojLogInfo(m_log, "SyncAccount called");
 
     MojObject accountId;
-    if (!payload.get("accountId", accountId)) {
+    if (!GetAccountId(payload, accountId)) {
         msg->replyError(MojErrInvalidArg, "Missing accountId");
         return MojErrNone;
     }
@@ -618,7 +650,7 @@ MojErr EasBusDispatcher::SyncFolder(MojServiceMessage* msg, MojObject& payload)
     MojLogInfo(m_log, "SyncFolder called");
 
     MojObject accountId, folderId;
-    if (!payload.get("accountId", accountId)) {
+    if (!GetAccountId(payload, accountId)) {
         msg->replyError(MojErrInvalidArg, "Missing accountId");
         return MojErrNone;
     }
@@ -924,6 +956,7 @@ public:
                          const MojObject& emailId,
                          const std::string& partId,
                          bool subscribe,
+                         const std::string& root,
                          MojLogger& log)
         : m_service(service)
         , m_client(client)
@@ -932,6 +965,7 @@ public:
         , m_emailId(emailId)
         , m_partId(partId)
         , m_subscribe(subscribe)
+        , m_root(root)
         , m_log(log)
         , m_getSlot(this, &AttachmentDownloadOp::GetEmailResponse)
         , m_mergeSlot(this, &AttachmentDownloadOp::MergeResponse)
@@ -1040,7 +1074,7 @@ private:
             serverId = std::string(emailIdStr.data(), emailIdStr.length());
         }
 
-        std::string dir = std::string(kAttBodyRoot) + "/" +
+        std::string dir = m_root + "/" +
                           AttSanitize(std::string(accIdStr.data(), accIdStr.length()));
         AttMakeDirs(dir);
 
@@ -1156,6 +1190,7 @@ private:
     MojObject                       m_emailId;
     std::string                     m_partId;
     bool                            m_subscribe;
+    std::string                     m_root;
     MojLogger&                      m_log;
 
     MojObject                       m_email;
@@ -1177,7 +1212,7 @@ MojErr EasBusDispatcher::DownloadAttachment(MojServiceMessage* msg, MojObject& p
     MojLogInfo(m_log, "DownloadAttachment called");
 
     MojObject accountId;
-    if (!payload.get("accountId", accountId)) {
+    if (!GetAccountId(payload, accountId)) {
         msg->replyError(MojErrInvalidArg, "Missing accountId");
         return MojErrNone;
     }
@@ -1213,8 +1248,13 @@ MojErr EasBusDispatcher::DownloadAttachment(MojServiceMessage* msg, MojObject& p
 
     MojRefCountedPtr<AttachmentDownloadOp> op(
         new AttachmentDownloadOp(m_service, client, msg, accountId, emailId,
-                                 partId, subscribe, m_log));
+                                 partId, subscribe, AttachmentRoot(), m_log));
     return op->Start();
+}
+
+std::string EasBusDispatcher::AttachmentRoot() const
+{
+    return kAttBodyRoot;
 }
 
 // moveEmail: {accountId, emailIds:[...] (or emailId), destFolderId (or folderId)}.
@@ -1226,7 +1266,7 @@ MojErr EasBusDispatcher::MoveEmail(MojServiceMessage* msg, MojObject& payload)
     MojLogInfo(m_log, "MoveEmail called");
 
     MojObject accountId;
-    if (!payload.get("accountId", accountId)) {
+    if (!GetAccountId(payload, accountId)) {
         msg->replyError(MojErrInvalidArg, "Missing accountId");
         return MojErrNone;
     }
@@ -1260,7 +1300,7 @@ MojErr EasBusDispatcher::DeleteEmail(MojServiceMessage* msg, MojObject& payload)
     MojLogInfo(m_log, "DeleteEmail called");
 
     MojObject accountId;
-    if (!payload.get("accountId", accountId)) {
+    if (!GetAccountId(payload, accountId)) {
         msg->replyError(MojErrInvalidArg, "Missing accountId");
         return MojErrNone;
     }
@@ -1297,7 +1337,7 @@ MojErr EasBusDispatcher::SendMail(MojServiceMessage* msg, MojObject& payload)
     MojLogInfo(m_log, "SendMail called");
 
     MojObject accountId;
-    if (!payload.get("accountId", accountId)) {
+    if (!GetAccountId(payload, accountId)) {
         msg->replyError(MojErrInvalidArg, "Missing accountId");
         return MojErrNone;
     }
@@ -1338,7 +1378,7 @@ MojErr EasBusDispatcher::MeetingResponse(MojServiceMessage* msg, MojObject& payl
     MojLogInfo(m_log, "MeetingResponse called");
 
     MojObject accountId;
-    if (!payload.get("accountId", accountId)) {
+    if (!GetAccountId(payload, accountId)) {
         msg->replyError(MojErrInvalidArg, "Missing accountId");
         return MojErrNone;
     }
@@ -1371,7 +1411,7 @@ MojErr EasBusDispatcher::SearchGal(MojServiceMessage* msg, MojObject& payload)
     MojLogInfo(m_log, "SearchGal called");
 
     MojObject accountId;
-    if (!payload.get("accountId", accountId)) {
+    if (!GetAccountId(payload, accountId)) {
         msg->replyError(MojErrInvalidArg, "Missing accountId");
         return MojErrNone;
     }

@@ -52,14 +52,17 @@ std::vector<unsigned char> Base64Decode(const std::string& in)
     std::vector<unsigned char> out;
     out.reserve((in.length() / 4) * 3 + 3);
 
-    int accum = 0;
+    // Unsigned: the bits already written out are never cleared, they are
+    // shifted out of the top, which a signed int may not do (it overflowed
+    // from the sixth symbol on).
+    unsigned int accum = 0;
     int bits = 0;
     for (size_t i = 0; i < in.length(); ++i) {
         int v = Base64Value(static_cast<unsigned char>(in[i]));
         if (v < 0) {
             continue;  // skip whitespace / padding / stray bytes
         }
-        accum = (accum << 6) | v;
+        accum = (accum << 6) | static_cast<unsigned int>(v);
         bits += 6;
         if (bits >= 8) {
             bits -= 8;

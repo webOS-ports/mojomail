@@ -28,7 +28,7 @@ directory:
 | `mojomail-imap-tests` | the IMAP response parsers, the request manager, UID maps, folder list diffs, special-folder picking, the sync engine, local-change sync, the login errors, the IDLE refresh limit |
 | `mojomail-pop-tests` | the old-emails cache |
 | `mojomail-smtp-tests` | CRLF termination, account validation |
-| `mojomail-eas-tests` | the command slot-leak fix (a failed EAS command releases its CommandManager slot, and Complete() is idempotent); what the calendar, contact and task adapters upload; the Sync command against a fake database and server, both ways; the queries DatabaseInterface sends to db8; EasClient's state machine, command queue, account record and lifecycle (`eas/test/client/`), with its commands answered by the test and the bus by `FakeBus` |
+| `mojomail-eas-tests` | the command slot-leak fix (a failed EAS command releases its CommandManager slot, and Complete() is idempotent); what the calendar, contact and task adapters upload; the Sync command against a fake database and server, both ways; the queries DatabaseInterface sends to db8; EasClient's state machine, command queue, account record and lifecycle (`eas/test/client/`), with its commands answered by the test and the bus by `FakeBus`; every bus method of EasBusDispatcher (`eas/test/dispatcher/`): what it starts, what it answers, and what it does with a payload that is malformed |
 
 The services' tests are linked from the service's own objects (the
 `mojomail-<service>-core` object library, everything but `main()`), with the
@@ -57,10 +57,29 @@ real `DatabaseInterface` on a `MojDbServiceClient` whose service records the
 payloads (`RecordingDbService`), so the queries the fake answers are checked
 as db8 would get them.
 
-Not driven by any test: `EasBusDispatcher`, `EasClient`'s state machine and
-the other commands (FolderSync, Ping, Provision, SendMail, ...), the curl
-transfer itself, and the message body `SyncCommand` writes to a file under
-`/var/lib/mojomail-eas`.
+`EasClient` (`eas/test/client/`) runs as `TestEasClient`: the commands its
+state machine makes (Options, Provision, FolderSync, Sync, Ping) come from
+virtual `Create*Command()` functions, and the test's versions keep their
+request and are answered by the test; what the client sends to other
+services goes to `FakeBus`. `ClientFixture` has the server's side of the
+handshake a step at a time.
+
+`EasBusDispatcher` (`eas/test/dispatcher/`) is called the way the service
+calls it, `CategoryHandler::invoke()` with the method's name and a payload,
+with `FakeMessage` as the caller's message. Its service is `FakeLunaService`,
+a `MojLunaService` without a bus that keeps the requests made with
+`createRequest()` for the test to answer, and its clients are
+`TestEasClient`s (`CreateClient()` is virtual). The two places where the
+dispatcher runs curl on the calling thread, the validateAccount probe and the
+attachment Fetch, talk to `LoopbackServer`, an HTTP server on 127.0.0.1 inside
+the test; attachments are written under a directory of the test's
+(`AttachmentRoot()` is virtual).
+
+Not driven by any test: SendMail, MoveEmail, DeleteEmail, MeetingResponse and
+GalSearch beyond being queued by their bus methods; exchangeCode's token
+request and validateAccount for an account without a server (both go to
+Microsoft's servers); the curl transfer on the worker threads; and the
+message body `SyncCommand` writes to a file under `/var/lib/mojomail-eas`.
 
 Tests that pin a fixed bug:
 
@@ -115,6 +134,34 @@ Tests that pin a fixed bug:
   not read the local changes leaves the folder's upload watermark alone.
   It used to move it to the highest revision anyway, and the changes it had
   not read were never uploaded
+- `EasClientSyncTest.SyncAccountOnAColdClientLoadsTheAccountThenSyncs`,
+  `SyncAccountDuringTheHandshakeRunsAfterIt`: a syncAccount that reaches a
+  client without its account (the first one after the service starts) is
+  kept and run once the account is there. It used to be dropped
+- `EasClientSeedTest.ASecondSeedBeforeTheFirstIsAnsweredReplacesIt`,
+  `FoldersAskedForTwiceAreLoadedOnce`,
+  `EasClientCredentialsTest.ASecondReadReplacesTheFirst`,
+  `EasClientCapabilitiesTest.ASecondChangeReplacesTheOneStillOut`,
+  `EasClientPurgeTest.APurgeAskedForTwiceStartsOverCleanly`: a slot is
+  cancelled before it goes on a second request (two token refreshes close
+  together connected one slot to two requests)
+- `EasClientCredentialsTest.WithoutATokenTheAccountIsInError`,
+  `EasDispatcherAccountTest.AFieldOfTheWrongTypeIsNotThere`,
+  `AccountUpdatedWithoutATokenAsksTheAccountsService`: a token that is
+  null, a number or an object is no token. db8 gives such a value as its
+  text, and "null" replaced the stored token
+- `EasClientStateTest.AnAccountWithoutARecordStartsBlankAndStopsAtOptions`:
+  an account with no server fails with "No server URL configured" instead
+  of asking the host "Microsoft-Server-ActiveSync"
+- `EasDispatcherTest.AnAccountIdThatIsNotAStringIsMissing`: an accountId
+  that is null, a number, an object or "" is refused; each used to make a
+  client that stayed until the service stopped
+- `EasDispatcherBridgeTest.ARequestThatCannotBeSentFailsTheCallAndFreesTheNext`:
+  a createBridgeAccount whose request to the Accounts service could not be
+  sent is answered with the error; it used to stay "in progress" and
+  refuse every later one
+- `EasDispatcherAttachmentTest.*` (under UBSan): the base64 decoder of the
+  attachment Fetch no longer overflows a signed int from the sixth symbol on
 
 Fixed without a test, as nothing here can drive them yet (there is no SMTP
 or IMAP session mock): SMTP's RCPT TO reply codes, the SMTP reply fields
