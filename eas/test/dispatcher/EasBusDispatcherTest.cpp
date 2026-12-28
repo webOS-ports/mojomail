@@ -588,6 +588,10 @@ TEST(EasDispatcherAccountTest, AccountDeletedRemovesTheAccountsDataAndStopsItsPu
 	// The account is in use: its push is running.
 	MojRefCountedPtr<TestEasClient> client = f.WarmClient("account-1");
 	client->GetAccount()->SetSyncFrequency(0);
+	EasFolder inbox;
+	inbox.SetServerId("5");
+	inbox.SetType(EasFolderType::DefaultInbox);
+	client->AddFolder(inbox);
 	client->StartPing();
 	f.Settle();
 	ASSERT_TRUE(client->PingActive());

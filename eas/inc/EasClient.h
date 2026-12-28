@@ -30,6 +30,7 @@
 #include "data/EasFolder.h"
 #include "CommonErrors.h"
 #include <boost/shared_ptr.hpp>
+#include <glib.h>
 #include <string>
 #include <vector>
 
@@ -185,8 +186,13 @@ public:
                       const std::vector<std::string>& deletes,
                       bool moreAvailable);
     void SyncKeyInvalid(const std::string& folderId);
+    // The results of a Ping. One that is not waited for any more (StopPing(),
+    // or another command cancelled the ping) changes nothing.
     void PingNoChanges();
     void PingChangesDetected(const std::vector<std::string>& folderIds);
+    void PingFailed(MailError::ErrorCode error, const std::string& text);
+    // The server named the heartbeat interval it accepts (Ping status 5).
+    void PingHeartbeatChanged(int seconds);
 
 protected:
     // State-machine transitions (constructs + queues the relevant EasCommand).
@@ -201,6 +207,35 @@ protected:
     void RunDeferredSyncs();
     void QueuePingCommand();
     void CancelPingCommand();
+    // Queue a Sync of m_folders[index].
+    void QueueFolderSync(size_t index);
+
+    // Push. StartPing() says push is wanted (m_pushWanted) and sends a Ping when
+    // nothing else is on its way; from then on the client keeps one out whenever
+    // it is idle with an empty queue, until StopPing(). A Ping is alone on the
+    // wire: any other command that is queued cancels it (InterruptPing()), and
+    // CommandComplete() sends the next one when the queue has drained.
+    //
+    // A Ping that fails, or that the server answers at once again and again,
+    // is not followed by the next one directly but after a wait that doubles
+    // (SchedulePingRetry()), so a server that refuses can never be asked in a
+    // loop. After kPingMaxFailures refusals in a row push stops and the account
+    // record gets the error; a connection that fails is tried again for as
+    // long as push is wanted, at the longest wait.
+    void InterruptPing();
+    // What every answered Ping does first; false when it is not waited for.
+    bool TakePingResult();
+    void SendPing();
+    void SchedulePingRetry();
+    void PingRetryDue();
+    static gboolean PingRetryCallback(gpointer data);
+    void DisarmPingRetry();
+    // Virtual for the unit tests, which have no minutes to wait and no clock
+    // to watch: the timer that calls PingRetryDue(), the wait it starts from,
+    // and the time a Ping's answer is measured with.
+    virtual void ArmPingRetry(int seconds);
+    virtual int PingRetryBaseSeconds() const { return 30; }
+    virtual gint64 MonotonicSeconds() const;
 
     // Where the state machine makes its commands, one virtual for each kind. The
     // unit tests override these to hand back commands whose requests stay in the
@@ -283,9 +318,18 @@ protected:
     // getting a first sync working.
     std::vector<EasFolder>  m_folders;
 
-    // Ping state
+    // Ping state. m_pingActive: a Ping is queued or on the wire and its answer
+    // is waited for; m_pingCommand is that Ping.
     bool            m_pingActive;
     int             m_pingHeartbeat;
+    MojRefCountedPtr<PingCommand>   m_pingCommand;
+    bool            m_pushWanted;           // StartPing() asked for push, StopPing() has not ended it
+    gint64          m_pingStartedAt;        // MonotonicSeconds() when the Ping was queued
+    int             m_pingFailures;         // failed Pings in a row
+    int             m_pingQuickReturns;     // Pings in a row answered within kPingQuickSeconds
+    bool            m_pingRetryPending;     // the next Ping waits for PingRetryDue()
+    guint           m_pingRetryTimer;       // glib source of that wait, 0 when none
+    bool            m_pushErrorReported;    // the account record carries the error of a failed push
 
     // Set when a seed/refresh needs a sync (and, in push mode, DirectPush) to run
     // once the account's folder list is in hand. FolderSyncSuccess() checks it and

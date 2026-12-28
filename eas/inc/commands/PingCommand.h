@@ -61,16 +61,27 @@ public:
     void ClearFolders() { m_folders.clear(); }
 
     // Status
-    PingStatus GetStatus() const { return m_status; }
+    // As the server sent it: one of PingStatus, or a number that is none.
+    int GetStatus() const { return m_status; }
     const std::vector<std::string>& GetChangedFolders() const { return m_changedFolders; }
     int GetServerHeartbeat() const { return m_serverHeartbeat; }
 
     virtual void Run();
-    void Cancel();
+    virtual void Cancel();
+    // The client hears of a failed ping here (EasClient::PingFailed), unless
+    // the ping was cancelled: then the client is not waiting for it.
+    virtual void Failure(MailError::ErrorCode error, const std::string& message);
+
+    // The server holds a Ping for the heartbeat interval; the transfer is
+    // given that and half a minute for the answer to arrive.
+    virtual long GetTransferTimeoutSeconds() const { return m_heartbeatInterval + 30; }
+    int GetHeartbeatInterval() const { return m_heartbeatInterval; }
 
 protected:
     virtual void HandleHttpResponse(int statusCode,
                                     const std::vector<unsigned char>& body);
+    // A cancelled ping just ends.
+    virtual void HandleTransferAborted();
 
     static MojLogger s_log;
 
@@ -81,9 +92,14 @@ private:
     void ProcessPingResponse();
     int                         m_heartbeatInterval;
     std::vector<PingFolder>     m_folders;
+    // The request was sent again with the heartbeat the server asked for
+    // (status 5); a second refusal fails the command.
+    bool                        m_heartbeatAdjusted;
 
     // Response
-    PingStatus                  m_status;
+    // An int, not a PingStatus: it holds whatever number the server sends, and
+    // a value outside the enumeration's range is not a PingStatus to load.
+    int                         m_status;
     std::vector<std::string>    m_changedFolders;
     int                         m_serverHeartbeat;
     int                         m_maxFolders;

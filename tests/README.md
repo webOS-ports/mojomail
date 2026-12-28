@@ -62,7 +62,12 @@ state machine makes (Options, Provision, FolderSync, Sync, Ping) come from
 virtual `Create*Command()` functions, and the test's versions keep their
 request and are answered by the test; what the client sends to other
 services goes to `FakeBus`. `ClientFixture` has the server's side of the
-handshake a step at a time.
+handshake a step at a time. The client's clock and the timer of its Ping
+retries are the test's too (`now`, `retries`, `PingRetryDue()`), so a wait of
+minutes takes no time. `EasClientWirePingTest` is the exception: its Pings
+are real `PingCommand`s that go through curl on a worker thread to
+`LoopbackServer`, which holds them the way a server holds a Ping, so that
+stopping one on the wire is tested where it happens (and under TSan).
 
 `EasBusDispatcher` (`eas/test/dispatcher/`) is called the way the service
 calls it, `CategoryHandler::invoke()` with the method's name and a payload,
@@ -78,8 +83,9 @@ the test; attachments are written under a directory of the test's
 Not driven by any test: SendMail, MoveEmail, DeleteEmail, MeetingResponse and
 GalSearch beyond being queued by their bus methods; exchangeCode's token
 request and validateAccount for an account without a server (both go to
-Microsoft's servers); the curl transfer on the worker threads; and the
-message body `SyncCommand` writes to a file under `/var/lib/mojomail-eas`.
+Microsoft's servers); the curl transfer on the worker threads for any
+command but Ping; and the message body `SyncCommand` writes to a file under
+`/var/lib/mojomail-eas`.
 
 Tests that pin a fixed bug:
 
@@ -154,6 +160,29 @@ Tests that pin a fixed bug:
   `ASecondRefusedFolderSyncKeyFailsTheCommand`: FolderSync status 9 is
   answered with one request from key 0. The command used to reset its key
   and then neither send nor end
+- `EasClientPingTest.ChangesOnTheServerAreSynced`,
+  `AQuietHeartbeatIsFollowedByTheNextPing`: push. Both steps were commented
+  out, so a change was noticed and never fetched, and push ended after the
+  first heartbeat. The id of a changed folder is also read where a server
+  puts it, as the text of `<Folder>`
+- `EasClientPingTest.ACommandThatIsQueuedCancelsThePing`,
+  `ASyncAccountDuringAPingSyncsAndPushGoesOn`,
+  `EasClientWirePingTest.StopPingEndsTheTransferOnTheWire`: a Ping makes way
+  for any other command and is taken off the wire. Cancelling was a flag
+  nothing looked at, a syncAccount during a Ping was ignored, and a Ping
+  that was stopped never completed
+- `EasClientPingTest.ThePingsTransferMayTakeAsLongAsTheHeartbeat`: the
+  transfer of a Ping had the 30 seconds of every other command
+- `EasClientPingTest.AFailedPingIsFollowedByTheNextOnlyAfterAWait`,
+  `AfterFiveRefusalsPushStopsWithAnAccountError`,
+  `AServerThatAnswersAtOnceIsNotAskedInALoop`,
+  `APingCanAskForAFolderSync`: a Ping that fails, or that asks for a
+  FolderSync, no longer stays "active" with nothing on the wire, and the
+  next one waits (30 s, doubling to 8 min) instead of following at once
+- `EasClientPingTest.AHeartbeatRefusedTwiceFailsThePing`,
+  `EachKindOfRefusalFailsThePing` (under UBSan): status 5 is answered once
+  with the server's interval, and a status that is no `PingStatus` is not
+  loaded as one
 - `EasClientSeedTest.ASecondSeedBeforeTheFirstIsAnsweredReplacesIt`,
   `FoldersAskedForTwiceAreLoadedOnce`,
   `EasClientCredentialsTest.ASecondReadReplacesTheFirst`,
@@ -205,7 +234,9 @@ Hardening (`hardening/`)
   (with LeakSanitizer) and TSan, each built with gcc and with clang, and
   under valgrind memcheck on the image toolchain's own build. clang also
   gets its integer and nullability checks, with boost's headers left out
-  (`sanitizer-ignorelist.txt`). The image toolchain ships no sanitizer
+  (`sanitizer-ignorelist.txt`). TSan leaves out what glib does to its own
+  memory across threads (`tsan-suppressions.txt`): glib is not instrumented
+  and its locks are invisible to the sanitizer. The image toolchain ships no sanitizer
   runtimes, so the host's gcc and clang build against the sysroot
   (`host-sysroot.cmake`); the host's glibc is the sysroot's.
 - `static-analysis.sh <corei7-64 workdir>`: gcc `-fanalyzer` at -O0 and -O2,

@@ -84,6 +84,7 @@ LoopbackServer::LoopbackServer()
 : m_listen(-1),
   m_port(0),
   m_nextAnswer(0),
+  m_hungUp(0),
   m_stop(false)
 {
 	// curl must not hand 127.0.0.1 to a proxy the build host has configured.
@@ -136,8 +137,24 @@ void LoopbackServer::Answer(int status, const std::string& headers, const std::s
 	canned.status = status;
 	canned.headers = headers;
 	canned.body = body;
+	canned.hold = false;
 	std::lock_guard<std::mutex> lock(m_mutex);
 	m_answers.push_back(canned);
+}
+
+void LoopbackServer::Hold()
+{
+	Canned canned;
+	canned.status = 0;
+	canned.hold = true;
+	std::lock_guard<std::mutex> lock(m_mutex);
+	m_answers.push_back(canned);
+}
+
+size_t LoopbackServer::HungUp()
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	return m_hungUp;
 }
 
 std::vector<LoopbackServer::Request> LoopbackServer::Requests()
@@ -228,11 +245,26 @@ void LoopbackServer::Handle(int fd)
 
 	Canned canned;
 	canned.status = 500;
+	canned.hold = false;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 		m_requests.push_back(request);
 		if (m_nextAnswer < m_answers.size()) {
 			canned = m_answers[m_nextAnswer++];
+		}
+	}
+	if (canned.hold) {
+		// Say nothing. recv() returns 0 when the client closes its side, and
+		// fails when the ten seconds of SO_RCVTIMEO are over.
+		for (;;) {
+			const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+			if (n == 0) {
+				std::lock_guard<std::mutex> lock(m_mutex);
+				++m_hungUp;
+			}
+			if (n <= 0) {
+				return;
+			}
 		}
 	}
 	char status[96];

@@ -203,6 +203,18 @@ void EasCommand::SetRequestHeaders(std::vector<std::string>& headers)
 //     Transfer; the ref is dropped on the main thread in TransferComplete.
 //   * MojRefCounted uses an atomic refcount, so the retain/release are safe even
 //     though we only touch them on the main thread here.
+//   * The command only refers to its EasClient; the Transfer holds a reference
+//     to that too, so a completion that arrives after the dispatcher let go of
+//     the client (account deleted, service closing) still finds it.
+//   * A transfer is stopped early with AbortTransfer(): an atomic flag the
+//     worker reads in libcurl's progress callback. Nothing else is shared.
+//   * The Transfer changes hands twice, through glib (g_thread_pool_push() to
+//     the worker, g_idle_add() back). Each side also marks the hand-over in
+//     Transfer::stage, an atomic, and the other reads it before it touches
+//     anything. glib's own locking already orders the two; the atomic states
+//     that order in the language's terms, where ThreadSanitizer can see it
+//     (glib's futex-based mutexes are invisible to it), so that a real race on
+//     a command's buffers is not lost among false ones.
 // ----------------------------------------------------------------------------
 
 GThreadPool* EasNetworkCommand::s_httpPool = NULL;
@@ -212,13 +224,17 @@ GThreadPool* EasNetworkCommand::s_httpPool = NULL;
 // result/httpCode.
 struct EasNetworkCommand::Transfer
 {
+    MojRefCountedPtr<EasClient>         client;   // the command refers to it, so it stays too
     MojRefCountedPtr<EasNetworkCommand> command;  // keeps the command alive across the hop
     CURL*               curl;
     struct curl_slist*  headers;
     CURLcode            result;
     long                httpCode;
+    // Who has the Transfer: see the thread-safety contract above.
+    enum Stage { OnMainThread, WithWorker, BackOnMainThread };
+    std::atomic<int>    stage;
 
-    Transfer() : curl(NULL), headers(NULL), result(CURLE_OK), httpCode(0) {}
+    Transfer() : curl(NULL), headers(NULL), result(CURLE_OK), httpCode(0), stage(OnMainThread) {}
 };
 
 namespace {
@@ -233,10 +249,14 @@ void EasNetworkCommand::TransferWorker(gpointer data, gpointer userData)
 {
     (void)userData;
     Transfer* t = static_cast<Transfer*>(data);
+    if (t->stage.load(std::memory_order_acquire) != Transfer::WithWorker) {
+        return;  // never: the main thread hands over before it pushes
+    }
 
     t->result = curl_easy_perform(t->curl);
     t->httpCode = 0;
     curl_easy_getinfo(t->curl, CURLINFO_RESPONSE_CODE, &t->httpCode);
+    t->stage.store(Transfer::BackOnMainThread, std::memory_order_release);
 
     // Hand the result back to the main loop. g_idle_add is safe to call from a
     // non-main thread (it attaches a source to the default main context, which is
@@ -248,6 +268,9 @@ void EasNetworkCommand::TransferWorker(gpointer data, gpointer userData)
 gboolean EasNetworkCommand::TransferComplete(gpointer data)
 {
     Transfer* t = static_cast<Transfer*>(data);
+    if (t->stage.load(std::memory_order_acquire) != Transfer::BackOnMainThread) {
+        return FALSE;  // never: the worker hands back before it posts this
+    }
 
     CURLcode result = t->result;
     long     httpCode = t->httpCode;
@@ -261,7 +284,9 @@ gboolean EasNetworkCommand::TransferComplete(gpointer data)
 
     // Hold a local ref so the command survives OnTransferComplete even if that
     // drops the last external reference (e.g. Complete() -> CommandManager
-    // cleanup); then release by letting `command` go out of scope.
+    // cleanup); then release by letting `command` go out of scope. The client
+    // is declared first, so it goes last: after the command that refers to it.
+    MojRefCountedPtr<EasClient> client = t->client;
     MojRefCountedPtr<EasNetworkCommand> command = t->command;
     delete t;
 
@@ -271,8 +296,39 @@ gboolean EasNetworkCommand::TransferComplete(gpointer data)
     return FALSE;  // one-shot idle source
 }
 
+// WORKER THREAD (or the main thread for an inline transfer).
+int EasNetworkCommand::ProgressCallback(void* userp, curl_off_t dltotal, curl_off_t dlnow,
+                                        curl_off_t ultotal, curl_off_t ulnow)
+{
+    (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
+    const EasNetworkCommand* cmd = static_cast<const EasNetworkCommand*>(userp);
+    return cmd->m_abortTransfer.load() ? 1 : 0;
+}
+
+void EasNetworkCommand::AbortTransfer()
+{
+    m_abortTransfer.store(true);
+}
+
+void EasNetworkCommand::Cancel()
+{
+    EasCommand::Cancel();
+    AbortTransfer();
+}
+
+void EasNetworkCommand::HandleTransferAborted()
+{
+    Failure(MailError::CONNECTION_FAILED, "Request cancelled");
+}
+
 void EasNetworkCommand::PerformTransferAsync(CURL* curl, struct curl_slist* ownedHeaders)
 {
+    // Every transfer can be stopped (see AbortTransfer()), whoever built the
+    // handle: all of them come through here.
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, &EasNetworkCommand::ProgressCallback);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, this);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+
     // Synchronous opt-out (FetchCommand): run inline so the caller can read the
     // result on the next line, preserving the legacy contract. Everything runs on
     // the main thread here, exactly as before.
@@ -314,9 +370,11 @@ void EasNetworkCommand::PerformTransferAsync(CURL* curl, struct curl_slist* owne
     }
 
     Transfer* t = new Transfer();
+    t->client = MojRefCountedPtr<EasClient>(&m_client);
     t->command = MojRefCountedPtr<EasNetworkCommand>(this);  // keep alive across the hop
     t->curl = curl;
     t->headers = ownedHeaders;
+    t->stage.store(Transfer::WithWorker, std::memory_order_release);
 
     GError* err = NULL;
     if (!g_thread_pool_push(s_httpPool, t, &err)) {
@@ -342,6 +400,14 @@ void EasNetworkCommand::PerformTransferAsync(CURL* curl, struct curl_slist* owne
 
 void EasNetworkCommand::OnTransferComplete(CURLcode result, long httpCode)
 {
+    if (m_abortTransfer.load()) {
+        // Stopped on purpose. That wins over an answer that was complete
+        // before the worker saw the request: whoever stopped the transfer has
+        // moved on and does not expect the answer to be acted on.
+        MojLogInfo(m_log, "Transfer of %s was cancelled", GetCommandName().c_str());
+        HandleTransferAborted();
+        return;
+    }
     if (result != CURLE_OK) {
         MojLogError(m_log, "CURL error: %s", curl_easy_strerror(result));
         HandleHttpError(static_cast<int>(result), curl_easy_strerror(result));
@@ -365,6 +431,7 @@ void EasNetworkCommand::ShutdownHttpTransfers()
 EasNetworkCommand::EasNetworkCommand(EasClient& client, EasCommandType::Type type, Priority priority)
     : EasCommand(client, type, priority)
     , m_runTransferSync(false)
+    , m_abortTransfer(false)
 {
 }
 
@@ -454,7 +521,7 @@ void EasNetworkCommand::SendRequest(const std::vector<unsigned char>& wbxml,
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl, CURLOPT_CAINFO, "/etc/ssl/certs/ca-certificates.crt");
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, GetTransferTimeoutSeconds());
 
     // Run the transfer off the main loop (see the plumbing block above). On
     // completion, OnTransferComplete() runs HandleHttpError/HandleHttpResponse

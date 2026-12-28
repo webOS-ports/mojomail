@@ -153,9 +153,8 @@ std::vector<unsigned char> PingReply(int status, const std::vector<std::string>&
 	if (!changedFolders.empty()) {
 		encoder.StartTag(EasTagCode::Ping_Folders);
 		for (size_t i = 0; i < changedFolders.size(); ++i) {
-			encoder.StartTag(EasTagCode::Ping_Folder);
-			encoder.Text(EasTagCode::Ping_Id, changedFolders[i]);
-			encoder.EndTag(EasTagCode::Ping_Folder);
+			// As a server sends it: the id is the text of <Folder>.
+			encoder.Text(EasTagCode::Ping_Folder, changedFolders[i]);
 		}
 		encoder.EndTag(EasTagCode::Ping_Folders);
 	}
@@ -169,14 +168,42 @@ std::vector<unsigned char> PingReply(int status, const std::vector<std::string>&
 
 int TestEasClient::s_live = 0;
 
+namespace {
+
+// A real Ping whose transfer gives up after the test's own time.
+class ImpatientPingCommand : public PingCommand
+{
+public:
+	ImpatientPingCommand(EasClient& client, long seconds) : PingCommand(client), m_seconds(seconds) {}
+
+	virtual long GetTransferTimeoutSeconds() const { return m_seconds; }
+
+private:
+	long	m_seconds;
+};
+
+} // namespace
+
 TestEasClient::TestEasClient(const MojObject& accountId,
 							 const boost::shared_ptr<DatabaseInterface>& database,
 							 FakeBus& bus, EasBusDispatcher* dispatcher, MojLunaService* service)
 : EasClient(service, dispatcher, accountId, database),
+  realPings(false),
+  realPingTimeout(0),
+  now(1000),
+  realRetryTimer(false),
   m_bus(bus),
   m_failNextSend(false)
 {
 	++s_live;
+}
+
+void TestEasClient::ArmPingRetry(int seconds)
+{
+	retries.push_back(seconds);
+	if (realRetryTimer) {
+		EasClient::ArmPingRetry(seconds);
+	}
 }
 
 TestEasClient::~TestEasClient()
@@ -243,6 +270,12 @@ MojRefCountedPtr<SyncCommand> TestEasClient::CreateSyncCommand(const MojObject& 
 
 MojRefCountedPtr<PingCommand> TestEasClient::CreatePingCommand()
 {
+	if (realPings) {
+		MojRefCountedPtr<PingCommand> real(realPingTimeout > 0 ? new ImpatientPingCommand(*this, realPingTimeout)
+															   : new PingCommand(*this));
+		sentPings.push_back(real);
+		return real;
+	}
 	MojRefCountedPtr<TestPingCommand> command(new TestPingCommand(*this));
 	pings.push_back(command);
 	return MojRefCountedPtr<PingCommand>(command.get());

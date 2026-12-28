@@ -28,8 +28,9 @@
 
 // An HTTP server on 127.0.0.1 inside the test, for the two places of the
 // dispatcher that run curl on the calling thread (the validateAccount probe
-// and the attachment Fetch). It gives the answers the test queued, one for
-// each connection, and keeps what it was asked. Nothing leaves the machine.
+// and the attachment Fetch) and for the transfers a command runs on a worker
+// thread. It gives the answers the test queued, one for each connection, and
+// keeps what it was asked. Nothing leaves the machine.
 class LoopbackServer
 {
 public:
@@ -57,7 +58,13 @@ public:
 	// lines ("Name: value\r\n" each) and body. With none queued it is a 500.
 	void Answer(int status, const std::string& headers = std::string(),
 				const std::string& body = std::string());
+	// The next request not answered yet gets no answer: the connection is
+	// held, as a server holds a Ping, until the client hangs up (or, so that
+	// a test cannot hang, for ten seconds).
+	void Hold();
 	std::vector<Request> Requests();
+	// The held connections the client closed.
+	size_t HungUp();
 
 	// The URL of a port on 127.0.0.1 nothing listens on.
 	static std::string ClosedUrl();
@@ -68,6 +75,7 @@ private:
 		int			status;
 		std::string	headers;
 		std::string	body;
+		bool		hold;
 	};
 
 	void Serve();
@@ -79,6 +87,7 @@ private:
 	std::vector<Canned>	m_answers;
 	size_t				m_nextAnswer;
 	std::vector<Request> m_requests;
+	size_t				m_hungUp;
 	bool				m_stop;
 	std::thread			m_thread;
 };

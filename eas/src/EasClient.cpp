@@ -28,6 +28,7 @@
 #include "commands/SyncCommand.h"
 #include "commands/PingCommand.h"
 
+#include <algorithm>
 #include <string>
 
 using namespace boost;
@@ -36,6 +37,16 @@ using namespace std;
 MojLogger EasClient::s_log("com.palm.eas.client");
 
 namespace {
+
+// A Ping is held by the server until something changes or the heartbeat runs
+// out. One that is answered sooner than this did not wait for anything.
+const gint64 kPingQuickSeconds = 5;
+// That many such answers in a row, and the next Ping waits.
+const int kPingQuickLimit = 3;
+// Pings the server refused, in a row, before push is given up.
+const int kPingMaxFailures = 5;
+// The wait before the next Ping doubles at most this often: 30 s to 8 min.
+const int kPingMaxBackoffSteps = 4;
 
 // obj[key] when it is a string that is not empty. MojObject's own string
 // getter turns a value of any type into text - null into "null", an object
@@ -88,6 +99,13 @@ EasClient::EasClient(MojLunaService* service,
     , m_state(State_NeedsAccountInfo)
     , m_pingActive(false)
     , m_pingHeartbeat(540)  // Default 9 minutes
+    , m_pushWanted(false)
+    , m_pingStartedAt(0)
+    , m_pingFailures(0)
+    , m_pingQuickReturns(0)
+    , m_pingRetryPending(false)
+    , m_pingRetryTimer(0)
+    , m_pushErrorReported(false)
     , m_syncAfterFolderSync(false)
     , m_foldersLoaded(false)
     , m_saveInFlight(false)
@@ -115,6 +133,8 @@ EasClient::EasClient(MojLunaService* service,
 
 EasClient::~EasClient()
 {
+    // The timer has this client's address.
+    DisarmPingRetry();
     MojLogInfo(m_log, "EasClient destroyed for account %s", m_accountIdString.c_str());
 }
 
@@ -186,6 +206,13 @@ void EasClient::QueueCommand(MojRefCountedPtr<EasCommand> command)
         MojLogWarning(m_log, "Cannot queue command - client is %s",
                       GetStateName(m_state));
         return;
+    }
+
+    // A Ping is held open by the server for minutes, and what it watches is
+    // about to change under it. Whatever else is to be sent ends it; the next
+    // one goes out when the queue has drained (CommandComplete()).
+    if (m_pingActive && command.get() != m_pingCommand.get()) {
+        InterruptPing();
     }
 
     m_commandManager->QueueCommand(command, false);
@@ -300,10 +327,19 @@ void EasClient::CommandComplete(Command* command)
     // QueueSyncCommands()'s whole folder list), go idle and start pushing —
     // nothing else currently observes the queue draining to make this
     // transition (see the State_Syncing case in CheckQueue()).
-    if (m_state == State_Syncing &&
-        m_commandManager->GetPendingCommandCount() == 0 &&
-        m_commandManager->GetActiveCommandCount() == 0) {
+    const bool drained = m_commandManager->GetPendingCommandCount() == 0 &&
+                         m_commandManager->GetActiveCommandCount() == 0;
+    if (m_state == State_Syncing && drained) {
         SetState(State_Idle);
+        StartPing();
+        return;
+    }
+
+    // The same when push is on and the last of anything else has finished: a
+    // Ping that was answered, one that was cancelled for a command, and that
+    // command. StartPing() decides whether the next one goes out now or after
+    // a wait.
+    if (m_state == State_Idle && drained && m_pushWanted && !m_pingActive) {
         StartPing();
         return;
     }
@@ -316,6 +352,13 @@ void EasClient::SyncAccount()
 {
     MojLogTrace(m_log);
     MojLogInfo(m_log, "SyncAccount requested for %s", m_accountIdString.c_str());
+
+    if (m_state == State_Pinging) {
+        // Push is waiting on the server; a sync that is asked for goes first.
+        // (It used to be ignored in this state.) The Ping starts again when the
+        // sync is over.
+        InterruptPing();
+    }
 
     if (m_state == State_Idle) {
         if (m_folders.empty() && !m_foldersLoaded && m_dbInterface) {
@@ -353,7 +396,7 @@ void EasClient::SyncAccount()
             break;
 
         default:
-            // Syncing already, pinging, in error or shut down: as before, nothing.
+            // Syncing already, in error or shut down: as before, nothing.
             break;
     }
 }
@@ -373,19 +416,12 @@ void EasClient::SyncFolder(const MojObject& folderId, bool reset)
     for (size_t i = 0; i < m_folders.size(); ++i) {
         if (m_folders[i].GetId() == folderId ||
             m_folders[i].GetServerId() == folderIdString) {
-            MojRefCountedPtr<SyncCommand> cmd = CreateSyncCommand(m_folders[i].GetId());
-            cmd->SetFolderServerId(m_folders[i].GetServerId());
-            cmd->SetCollectionClass(m_folders[i].GetCollectionClass());
             if (reset) {
                 // Download the collection again from the start; the items are
                 // merged onto the stored rows by serverId.
                 m_folders[i].SetSyncKey("0");
             }
-            cmd->SetSyncKey(m_folders[i].GetSyncKey());
-            if (m_account) {
-                cmd->SetFilterType(SyncCommand::FilterTypeForDays(m_account->GetSyncWindow()));
-            }
-            QueueCommand(cmd);
+            QueueFolderSync(i);
             return;
         }
     }
@@ -438,6 +474,19 @@ void EasClient::SyncFolder(const MojObject& folderId, bool reset)
     } else {
         CheckQueue();
     }
+}
+
+void EasClient::QueueFolderSync(size_t index)
+{
+    const EasFolder& folder = m_folders[index];
+    MojRefCountedPtr<SyncCommand> cmd = CreateSyncCommand(folder.GetId());
+    cmd->SetFolderServerId(folder.GetServerId());
+    cmd->SetCollectionClass(folder.GetCollectionClass());
+    cmd->SetSyncKey(folder.GetSyncKey());
+    if (m_account) {
+        cmd->SetFilterType(SyncCommand::FilterTypeForDays(m_account->GetSyncWindow()));
+    }
+    QueueCommand(cmd);
 }
 
 void EasClient::RunDeferredSyncs()
@@ -555,6 +604,25 @@ void EasClient::StartPing()
         return;
     }
 
+    m_pushWanted = true;
+
+    if (m_pingRetryPending) {
+        // The last Ping failed or came back too fast; the next one has its time.
+        MojLogInfo(m_log, "Ping for %s waits for its retry", m_accountIdString.c_str());
+        return;
+    }
+    if (m_pingQuickReturns >= kPingQuickLimit) {
+        // The server keeps answering at once. Asking again straight away
+        // would go round as fast as the network allows.
+        SchedulePingRetry();
+        return;
+    }
+
+    SendPing();
+}
+
+void EasClient::SendPing()
+{
     MojLogInfo(m_log, "Starting ping for account %s", m_accountIdString.c_str());
     m_pingActive = true;
     SetState(State_Pinging);
@@ -565,22 +633,116 @@ void EasClient::StopPing()
 {
     MojLogTrace(m_log);
 
+    // Push is over until the next StartPing(): no Ping after the command that
+    // is running, and none when a wait runs out.
+    m_pushWanted = false;
+    m_pingRetryPending = false;
+    DisarmPingRetry();
+
     if (!m_pingActive) {
         return;
     }
 
     MojLogInfo(m_log, "Stopping ping for account %s", m_accountIdString.c_str());
-    m_pingActive = false;
+    InterruptPing();
+}
 
-    // Best-effort: CommandManager exposes no cancel-in-flight primitive, so a
-    // ping already on the wire just runs to completion — PingNoChanges()/
-    // PingChangesDetected() both re-check m_pingActive/m_state before acting on
-    // it, so a stale response after StopPing() is a harmless no-op.
+void EasClient::InterruptPing()
+{
+    if (!m_pingActive) {
+        return;
+    }
+
+    // The Ping on the wire is cancelled: its transfer is stopped and the
+    // command ends without reporting anything (see PingCommand). Until that has
+    // come back through the main loop it still counts as running, but its
+    // answer, should one have crossed the cancel, is not waited for.
+    m_pingActive = false;
     CancelPingCommand();
 
     if (m_state == State_Pinging) {
         SetState(State_Idle);
     }
+}
+
+bool EasClient::TakePingResult()
+{
+    if (!m_pingActive || m_state != State_Pinging) {
+        MojLogInfo(m_log, "Ping answer for %s is not waited for any more", m_accountIdString.c_str());
+        return false;
+    }
+
+    m_pingActive = false;
+    m_pingCommand.reset();
+    SetState(State_Idle);
+
+    m_pingFailures = 0;
+    if (MonotonicSeconds() - m_pingStartedAt < kPingQuickSeconds) {
+        ++m_pingQuickReturns;
+    } else {
+        m_pingQuickReturns = 0;
+    }
+
+    if (m_pushErrorReported) {
+        // Push works again: take back the error PingFailed() put on the account.
+        m_pushErrorReported = false;
+        ClearAccountError();
+    }
+    return true;
+}
+
+void EasClient::SchedulePingRetry()
+{
+    int steps = m_pingFailures > 0 ? m_pingFailures - 1 : m_pingQuickReturns - kPingQuickLimit;
+    if (steps < 0) {
+        steps = 0;
+    } else if (steps > kPingMaxBackoffSteps) {
+        steps = kPingMaxBackoffSteps;
+    }
+    const int seconds = PingRetryBaseSeconds() << steps;
+
+    MojLogInfo(m_log, "Next ping for %s in %d s", m_accountIdString.c_str(), seconds);
+    m_pingRetryPending = true;
+    ArmPingRetry(seconds);
+}
+
+void EasClient::ArmPingRetry(int seconds)
+{
+    DisarmPingRetry();
+    m_pingRetryTimer = g_timeout_add_seconds(static_cast<guint>(seconds),
+                                             &EasClient::PingRetryCallback, this);
+}
+
+void EasClient::DisarmPingRetry()
+{
+    if (m_pingRetryTimer != 0) {
+        g_source_remove(m_pingRetryTimer);
+        m_pingRetryTimer = 0;
+    }
+}
+
+gboolean EasClient::PingRetryCallback(gpointer data)
+{
+    EasClient* client = static_cast<EasClient*>(data);
+    client->m_pingRetryTimer = 0;  // the source goes with this return
+    client->PingRetryDue();
+    return FALSE;
+}
+
+void EasClient::PingRetryDue()
+{
+    m_pingRetryPending = false;
+
+    // Not idle: something else is running, and the Ping follows it through
+    // CommandComplete() and StartPing().
+    if (m_pushWanted && !m_pingActive && m_state == State_Idle) {
+        SendPing();
+    }
+}
+
+gint64 EasClient::MonotonicSeconds() const
+{
+    return g_get_monotonic_time() / G_USEC_PER_SEC;
 }
 
 void EasClient::PurgeAccountData()
@@ -869,6 +1031,10 @@ void EasClient::SeedAccount(const boost::shared_ptr<EasAccount>& account)
     // re-provision), or uses `account` as-is for a genuine first login. The record
     // is created on the first SaveAccountToDatabase() during that handshake.
     m_seedAccount = account;
+    // A Ping that is out carries the token this seed replaces, and the client
+    // leaves the state its answer is waited in: end it. Push starts again
+    // after the sync the seed leads to.
+    InterruptPing();
     SetState(State_GettingAccount);
     GetAccountFromDatabase();
 
@@ -1242,28 +1408,53 @@ void EasClient::QueuePingCommand()
 {
     MojLogTrace(m_log);
 
+    // Monitor the same collection classes we sync (see QueueSyncCommands).
+    // Notes and unmapped folder types ("") aren't synced, and a class the
+    // server doesn't expect in a Ping request trips a "Ping syntax/param
+    // error", so those are excluded here too.
+    std::vector<size_t> watched;
+    for (size_t i = 0; i < m_folders.size(); ++i) {
+        const std::string collectionClass = m_folders[i].GetCollectionClass();
+        if (collectionClass == "Email" || collectionClass == "Calendar" ||
+            collectionClass == "Contacts" || collectionClass == "Tasks") {
+            watched.push_back(i);
+        }
+    }
+
+    if (watched.empty()) {
+        // Nothing to watch. A Ping without folders is an error to the server
+        // and was one to the command; it is not a failure of push, there is
+        // just nothing to wait for until the account has folders.
+        MojLogInfo(m_log, "No folders to watch for %s, no ping", m_accountIdString.c_str());
+        m_pingActive = false;
+        if (m_state == State_Pinging) {
+            SetState(State_Idle);
+        }
+        return;
+    }
+
     MojRefCountedPtr<PingCommand> cmd = CreatePingCommand();
     cmd->SetHeartbeatInterval(m_pingHeartbeat);
-    for (size_t i = 0; i < m_folders.size(); ++i) {
-        // Monitor the same collection classes we sync (see QueueSyncCommands).
-        // Notes and unmapped folder types ("") aren't synced, and a class the
-        // server doesn't expect in a Ping request trips a "Ping syntax/param
-        // error", so those are excluded here too.
-        const std::string collectionClass = m_folders[i].GetCollectionClass();
-        if (collectionClass != "Email" && collectionClass != "Calendar" &&
-            collectionClass != "Contacts" && collectionClass != "Tasks") {
-            continue;
-        }
-        cmd->AddFolder(m_folders[i].GetServerId(), collectionClass);
+    for (size_t i = 0; i < watched.size(); ++i) {
+        cmd->AddFolder(m_folders[watched[i]].GetServerId(),
+                       m_folders[watched[i]].GetCollectionClass());
     }
+    m_pingCommand = cmd;
+    m_pingStartedAt = MonotonicSeconds();
     QueueCommand(cmd);
 }
 
 void EasClient::CancelPingCommand()
 {
     MojLogTrace(m_log);
-    // See StopPing() — no cancel-in-flight primitive; this is intentionally a
-    // no-op beyond the m_pingActive flag flip StopPing() already did.
+
+    if (m_pingCommand.get()) {
+        // Stops the long poll on its worker thread within about a second (see
+        // EasNetworkCommand::AbortTransfer()); the command then completes on
+        // the main loop like any other.
+        m_pingCommand->Cancel();
+        m_pingCommand.reset();
+    }
 }
 
 void EasClient::OptionsSuccess(float version, const std::string& serverType, bool searchSupported)
@@ -1390,6 +1581,14 @@ void EasClient::FolderSyncRequired()
 {
     MojLogInfo(m_log, "FolderSync required - folder hierarchy changed");
 
+    if (m_pingActive && TakePingResult()) {
+        // It was a Ping that said so (status 7). That Ping is answered - it
+        // used to stay "active" with nothing on the wire, which kept every
+        // later StartPing() from sending one - and with the new folder list
+        // the account is synced, after which push starts again.
+        m_syncAfterFolderSync = true;
+    }
+
     // Reset folder sync key to force full re-sync
     m_folderSyncKey = "0";
     if (m_account) {
@@ -1466,10 +1665,20 @@ void EasClient::PingNoChanges()
 {
     MojLogInfo(m_log, "Ping: no changes detected");
 
-    // Restart ping if still active
-    if (m_pingActive && m_state == State_Pinging) {
-        // QueuePingCommand();
+    if (!TakePingResult()) {
+        return;
     }
+
+    // "No changes" is what a heartbeat that ran out is answered with. A server
+    // (or something in between: an empty 200 counts as this too) that gives it
+    // at once would be asked again at once, for ever: the next Ping waits.
+    if (m_pingQuickReturns > 0 && m_pingQuickReturns < kPingQuickLimit) {
+        m_pingQuickReturns = kPingQuickLimit;
+    }
+
+    // The client is idle now. The next Ping is sent when this one has
+    // completed: CommandComplete() -> StartPing(). (The step was commented
+    // out here, so push ended after the first quiet heartbeat.)
 }
 
 void EasClient::PingChangesDetected(const std::vector<std::string>& folderIds)
@@ -1480,20 +1689,102 @@ void EasClient::PingChangesDetected(const std::vector<std::string>& folderIds)
         MojLogInfo(m_log, "  Changed folder: %s", folderIds[i].c_str());
     }
 
-    // Stop pinging and start syncing changed folders
-    m_pingActive = false;
-    SetState(State_Syncing);
-
-    for (size_t i = 0; i < folderIds.size(); ++i) {
-        // QueueSyncCommand(folderIds[i]);
+    if (!TakePingResult()) {
+        return;
     }
 
-    CheckQueue();
+    // Sync the folders that changed; when the last Sync has completed the
+    // client is idle again and CommandComplete() sends the next Ping. (The
+    // syncs were commented out here: a change was noticed and never fetched,
+    // and the next Ping was answered at once with the same change.)
+    std::vector<size_t> changed;
+    bool unknown = false;
+    for (size_t i = 0; i < folderIds.size(); ++i) {
+        bool found = false;
+        for (size_t j = 0; j < m_folders.size(); ++j) {
+            if (m_folders[j].GetServerId() == folderIds[i]) {
+                found = true;
+                if (std::find(changed.begin(), changed.end(), j) == changed.end()) {
+                    changed.push_back(j);
+                }
+                break;
+            }
+        }
+        unknown = unknown || !found;
+    }
+
+    if (unknown) {
+        // A folder this client has never heard of: the list is out of date.
+        // Fetch what changed in it, then sync the account, which takes the
+        // new folder and the known ones with it.
+        m_syncAfterFolderSync = true;
+        SetState(State_NeedsFolderSync);
+        CheckQueue();
+        return;
+    }
+
+    if (changed.empty()) {
+        // "Changes" without saying where: look everywhere.
+        SyncAccount();
+        return;
+    }
+
+    SetState(State_Syncing);
+    for (size_t i = 0; i < changed.size(); ++i) {
+        QueueFolderSync(changed[i]);
+    }
+}
+
+void EasClient::PingFailed(MailError::ErrorCode error, const std::string& text)
+{
+    if (!m_pingActive) {
+        return;
+    }
+    m_pingActive = false;
+    m_pingCommand.reset();
+    if (m_state == State_Pinging) {
+        SetState(State_Idle);
+    }
+
+    ++m_pingFailures;
+    MojLogWarning(m_log, "Ping for %s failed (%d in a row): %s",
+                  m_accountIdString.c_str(), m_pingFailures, text.c_str());
+
+    if (error != MailError::CONNECTION_FAILED && m_pingFailures >= kPingMaxFailures) {
+        // The server answers and keeps refusing. Stop asking, and say so on
+        // the account. Syncing is not touched: the client stays idle, and the
+        // next sync that ends tries push again (StartPing()), once.
+        MojLogError(m_log, "Push for %s stopped after %d failed pings",
+                    m_accountIdString.c_str(), m_pingFailures);
+        m_pushWanted = false;
+        if (m_account) {
+            m_account->SetHasError(true);
+            m_account->SetErrorText(text);
+            m_pushErrorReported = true;
+            SaveAccountToDatabase();
+        }
+        return;
+    }
+
+    // No connection (the usual case: the network went away), or not refused
+    // often enough to give up: again after a wait that doubles each time.
+    SchedulePingRetry();
+}
+
+void EasClient::PingHeartbeatChanged(int seconds)
+{
+    if (seconds > 0) {
+        MojLogInfo(m_log, "Ping heartbeat for %s is now %d s", m_accountIdString.c_str(), seconds);
+        m_pingHeartbeat = seconds;
+    }
 }
 
 void EasClient::SetAccountError(MailError::ErrorCode errorCode, const std::string& errorText)
 {
     MojLogError(m_log, "Account error: %d - %s", errorCode, errorText.c_str());
+
+    // No Ping is waited for in State_Error.
+    InterruptPing();
 
     if (m_account) {
         m_account->SetHasError(true);

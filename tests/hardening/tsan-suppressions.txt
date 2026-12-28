@@ -1,0 +1,14 @@
+# ThreadSanitizer suppressions for run-sanitizers.sh.
+#
+# glib is not built with ThreadSanitizer, and its mutexes are futexes of its
+# own, which the sanitizer cannot see. So whatever glib allocates in one
+# thread and frees in another under its own lock - the item of a thread
+# pool's queue, pushed by the main thread and freed by the pool's thread, and
+# the idle source a worker thread adds and the main loop frees - is reported
+# as a race between malloc() and free(). This takes glib's own calls of the
+# intercepted functions (malloc, free, memset...) out of the picture. It hides
+# nothing in mojomail: code built here is instrumented and still checked,
+# including every access to what it hands from one thread to another through
+# glib (see Transfer::stage in eas/src/commands/EasCommand.cpp for how that
+# hand-over is made visible).
+called_from_lib:libglib-2.0.so

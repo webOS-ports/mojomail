@@ -76,7 +76,22 @@ public:
 	{
 		ASSERT_TRUE(Waiting()) << "the command is not waiting for a reply";
 		m_answered = m_bodies.size();
+		if (this->IsTransferAborted()) {
+			// The answer crossed the cancel: the transfer's completion finds
+			// the command cancelled and does not look at it.
+			this->OnTransferComplete(CURLE_OK, httpStatus);
+			return;
+		}
 		this->HandleHttpResponse(httpStatus, body);
+	}
+	// The transfer comes back the way a cancelled one does: stopped by the
+	// progress callback, with no answer.
+	void ReplyAborted()
+	{
+		ASSERT_TRUE(Waiting()) << "the command is not waiting for a reply";
+		ASSERT_TRUE(this->IsTransferAborted()) << "nothing cancelled the transfer";
+		m_answered = m_bodies.size();
+		this->OnTransferComplete(CURLE_ABORTED_BY_CALLBACK, 0);
 	}
 	void Reply(const std::vector<unsigned char>& body) { Reply(200, body); }
 	void ReplyHttp(int httpStatus) { Reply(httpStatus, std::vector<unsigned char>()); }
@@ -184,6 +199,12 @@ public:
 	std::vector<MojRefCountedPtr<TestFolderSyncCommand> >	folderSyncs;
 	std::vector<TestSyncCommandPtr>							syncs;
 	std::vector<MojRefCountedPtr<TestPingCommand> >			pings;
+	// Make PingCommands that really send (to the account's server, which the
+	// test points at a LoopbackServer); they are kept here instead.
+	bool													realPings;
+	// The time such a Ping's transfer may take, in seconds; 0 for its own.
+	long													realPingTimeout;
+	std::vector<MojRefCountedPtr<PingCommand> >				sentPings;
 	size_t CommandsMade() const
 	{
 		return options.size() + provisions.size() + folderSyncs.size() + syncs.size() + pings.size();
@@ -199,6 +220,23 @@ public:
 	EasFolder Folder(const std::string& serverId) const;
 	void AddFolder(const EasFolder& folder) { m_folders.push_back(folder); m_foldersLoaded = true; }
 	bool PingActive() const { return m_pingActive; }
+	bool PushWanted() const { return m_pushWanted; }
+	bool RetryPending() const { return m_pingRetryPending; }
+	int Heartbeat() const { return m_pingHeartbeat; }
+	bool PushErrorReported() const { return m_pushErrorReported; }
+
+	// The time the client measures a Ping's answer with, in seconds. It
+	// stands still unless the test moves it: an answer given without
+	// moving it came "at once".
+	gint64 now;
+	// A whole heartbeat goes by.
+	void HeartbeatPasses() { now += 600; }
+	// The waits the client asked for before its next Ping, in seconds,
+	// oldest first. The wait is over when the test calls PingRetryDue().
+	std::vector<int> retries;
+	// Use the client's own timer instead, with waits that start at one second.
+	bool realRetryTimer;
+	using EasClient::PingRetryDue;
 	bool SyncWhenReady() const { return m_syncAfterFolderSync; }
 	std::string FolderSyncKey() const { return m_folderSyncKey; }
 	std::string StateName() { return GetStateName(GetState()); }
@@ -227,6 +265,9 @@ protected:
 	virtual MojRefCountedPtr<EasCommand> CreateFolderSyncCommand();
 	virtual MojRefCountedPtr<SyncCommand> CreateSyncCommand(const MojObject& folderId);
 	virtual MojRefCountedPtr<PingCommand> CreatePingCommand();
+	virtual void ArmPingRetry(int seconds);
+	virtual int PingRetryBaseSeconds() const { return realRetryTimer ? 1 : EasClient::PingRetryBaseSeconds(); }
+	virtual gint64 MonotonicSeconds() const { return now; }
 
 private:
 	static int	s_live;

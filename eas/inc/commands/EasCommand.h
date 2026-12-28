@@ -27,6 +27,7 @@
 #include "EasCoreDefs.h"
 #include <glib.h>
 #include <curl/curl.h>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -109,6 +110,26 @@ public:
 
     virtual void Run();
 
+    // Cancel() also stops the transfer that is on its way, if there is one: see
+    // AbortTransfer().
+    virtual void Cancel();
+
+    // Stop the transfer this command has on a worker thread. The worker sees
+    // the request the next time libcurl calls its progress function (about once
+    // a second while nothing moves, more often otherwise) and ends the transfer
+    // there; the completion then arrives on the main loop as it always does,
+    // once, and goes to HandleTransferAborted() instead of the response
+    // handlers - also when the answer happened to be complete already. With no
+    // transfer on its way this only marks the command; one started afterwards
+    // ends at its first progress call. May be called from any thread.
+    void AbortTransfer();
+    bool IsTransferAborted() const { return m_abortTransfer.load(); }
+
+    // How long libcurl may take over one transfer of this command, in seconds.
+    // 30 for a request and its answer; a command the server holds open on
+    // purpose (Ping) says how long that is.
+    virtual long GetTransferTimeoutSeconds() const { return 30; }
+
     // Drain and tear down the shared HTTP worker pool. Called once from the
     // service shutdown path (EasBusDispatcher::close()) BEFORE the EasClients are
     // destroyed, so no worker is still touching a curl handle / command when the
@@ -148,6 +169,12 @@ protected:
     // subclass could specialise, though none needs to today.
     virtual void OnTransferComplete(CURLcode result, long httpCode);
 
+    // Invoked on the MAIN thread, in place of the response handlers, when the
+    // transfer was stopped with AbortTransfer(). Whatever the server sent is
+    // not looked at. The default fails the command (which completes it and, for
+    // the commands that hold a caller's message, answers that caller).
+    virtual void HandleTransferAborted();
+
     virtual void HandleHttpResponse(int statusCode,
                                     const std::vector<unsigned char>& body);
     void HandleHttpError(int errorCode, const std::string& message);
@@ -166,6 +193,13 @@ private:
     // CURL callback
     static size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp);
     static size_t HeaderCallback(char* buffer, size_t size, size_t nitems, void* userp);
+    // WORKER THREAD: non-zero, which ends the transfer, once AbortTransfer() was called.
+    static int ProgressCallback(void* userp, curl_off_t dltotal, curl_off_t dlnow,
+                                curl_off_t ultotal, curl_off_t ulnow);
+
+    // Set by AbortTransfer() (any thread), read by the worker in
+    // ProgressCallback() and by the main thread in OnTransferComplete().
+    std::atomic<bool>   m_abortTransfer;
 
     // Worker-pool plumbing (defined in EasCommand.cpp). Transfer is the per-request
     // state carried main-thread -> worker -> main-thread; the two statics are the
