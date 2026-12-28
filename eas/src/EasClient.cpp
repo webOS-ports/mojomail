@@ -959,11 +959,21 @@ void EasClient::LoadFoldersFromDatabase()
     MojErr err = m_dbInterface->GetFolders(m_loadFoldersSlot, m_accountId);
     if (err != MojErrNone) {
         MojLogError(m_log, "LoadFoldersFromDatabase failed to issue request: %d", (int)err);
-        // Fall back to a sync anyway; QueueSyncCommands() will no-op on an empty
-        // folder set rather than wedging the client.
+        // Nothing was read, and it is not asked for again. A sync that waited
+        // for the folders runs on what the client has - with no folders
+        // QueueSyncCommands() ends at once - rather than wedging the client.
+        // (Not through RunDeferredSyncs(): SyncAccount() and SyncFolder() call
+        // this function.)
         m_foldersLoaded = true;
         if (m_state == State_Idle) {
-            RunDeferredSyncs();
+            m_foldersToSync.clear();
+            if (m_syncAfterFolderSync) {
+                m_syncAfterFolderSync = false;
+                SetState(State_Syncing);
+                QueueSyncCommands();
+            } else {
+                CheckQueue();
+            }
         }
     }
 }

@@ -231,10 +231,12 @@ struct EasNetworkCommand::Transfer
     CURLcode            result;
     long                httpCode;
     // Who has the Transfer: see the thread-safety contract above.
-    enum Stage { OnMainThread, WithWorker, BackOnMainThread };
+    enum Stage : unsigned char { OnMainThread, WithWorker, BackOnMainThread };
     std::atomic<int>    stage;
 
-    Transfer() : curl(NULL), headers(NULL), result(CURLE_OK), httpCode(0), stage(OnMainThread) {}
+    Transfer(EasClient& owner, EasNetworkCommand* cmd, CURL* handle, struct curl_slist* list)
+    : client(&owner), command(cmd), curl(handle), headers(list),
+      result(CURLE_OK), httpCode(0), stage(OnMainThread) {}
 };
 
 namespace {
@@ -249,13 +251,15 @@ void EasNetworkCommand::TransferWorker(gpointer data, gpointer userData)
 {
     (void)userData;
     Transfer* t = static_cast<Transfer*>(data);
-    if (t->stage.load(std::memory_order_acquire) != Transfer::WithWorker) {
-        return;  // never: the main thread hands over before it pushes
+    // Always true: the main thread hands over before it pushes. Were it not,
+    // the transfer is not run, and still handed back to be cleaned up.
+    if (t->stage.load(std::memory_order_acquire) == Transfer::WithWorker) {
+        t->result = curl_easy_perform(t->curl);
+        t->httpCode = 0;
+        curl_easy_getinfo(t->curl, CURLINFO_RESPONSE_CODE, &t->httpCode);
+    } else {
+        t->result = CURLE_FAILED_INIT;
     }
-
-    t->result = curl_easy_perform(t->curl);
-    t->httpCode = 0;
-    curl_easy_getinfo(t->curl, CURLINFO_RESPONSE_CODE, &t->httpCode);
     t->stage.store(Transfer::BackOnMainThread, std::memory_order_release);
 
     // Hand the result back to the main loop. g_idle_add is safe to call from a
@@ -268,12 +272,11 @@ void EasNetworkCommand::TransferWorker(gpointer data, gpointer userData)
 gboolean EasNetworkCommand::TransferComplete(gpointer data)
 {
     Transfer* t = static_cast<Transfer*>(data);
-    if (t->stage.load(std::memory_order_acquire) != Transfer::BackOnMainThread) {
-        return FALSE;  // never: the worker hands back before it posts this
-    }
+    // Always true: the worker hands back before it posts this.
+    const bool handedBack = t->stage.load(std::memory_order_acquire) == Transfer::BackOnMainThread;
 
-    CURLcode result = t->result;
-    long     httpCode = t->httpCode;
+    CURLcode result = handedBack ? t->result : CURLE_FAILED_INIT;
+    long     httpCode = handedBack ? t->httpCode : 0;
 
     if (t->headers) {
         curl_slist_free_all(t->headers);
@@ -369,11 +372,8 @@ void EasNetworkCommand::PerformTransferAsync(CURL* curl, struct curl_slist* owne
         }
     }
 
-    Transfer* t = new Transfer();
-    t->client = MojRefCountedPtr<EasClient>(&m_client);
-    t->command = MojRefCountedPtr<EasNetworkCommand>(this);  // keep alive across the hop
-    t->curl = curl;
-    t->headers = ownedHeaders;
+    // Holds this command and its client across the hop.
+    Transfer* t = new Transfer(m_client, this, curl, ownedHeaders);
     t->stage.store(Transfer::WithWorker, std::memory_order_release);
 
     GError* err = NULL;
