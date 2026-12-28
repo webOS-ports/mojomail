@@ -43,6 +43,14 @@ public:
     static const char* const SYNC_KEY;
     static const char* const CONVERSATION_ID;
 
+    // Transient fields ParseFromEas stashes on the db object so SyncCommand can
+    // turn the body into an on-disk part: the Email app loads the body from a
+    // file path (not inline content), and a large/HTML body inlined in the db8
+    // object breaks the put ("invalid json"). SyncCommand writes the file, builds
+    // the real "body" part, and removes these before persisting.
+    static const char* const TRANSIENT_BODY_DATA;  // "_easBodyData"
+    static const char* const TRANSIENT_BODY_MIME;  // "_easBodyMime"
+
     /**
      * Parse EAS ApplicationData into email database object
      * @param easData - MojObject containing parsed EAS email fields
@@ -92,6 +100,12 @@ private:
      * Convert Unix timestamp to EAS date string
      */
     static std::string FormatEasDate(int64_t timestamp);
+
+    /**
+     * Build a short plain-text preview snippet for the message list ("summary").
+     * Strips tags when the body is HTML, collapses whitespace, and truncates.
+     */
+    static std::string MakeSummary(const std::string& body, bool isHtml);
 };
 
 #endif /* EASEMAILADAPTER_H_ */

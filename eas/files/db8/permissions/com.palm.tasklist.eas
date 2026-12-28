@@ -1,0 +1,56 @@
+[
+	{
+		"type": "db.kind",
+		"object": "com.palm.tasklist.eas:1",
+		"caller": "com.palm.eas",
+		"operations": {
+			"create": "allow",
+			"read": "allow",
+			"update": "allow",
+			"delete": "allow"
+		}
+	},
+	{
+		"type": "db.kind",
+		"object": "com.palm.tasklist.eas:1",
+		"caller": "com.palm.app.tasks",
+		"operations": {
+			"read": "allow",
+			"update": "allow",
+			"delete": "allow"
+		}
+	},
+	{
+		"type": "db.kind",
+		"object": "com.palm.tasklist.eas:1",
+		"caller": "com.palm.service.tasks",
+		"operations": {
+			"read": "allow",
+			"update": "allow"
+		}
+	},
+	{
+		"type": "db.kind",
+		"object": "com.palm.tasklist.eas:1",
+		"caller": "com.palm.*",
+		"operations": {
+			"read": "allow"
+		}
+	},
+	{
+		"type": "db.kind",
+		"object": "com.palm.tasklist.eas:1",
+		"caller": "com.webos.*",
+		"operations": {
+			"read": "allow"
+		}
+	},
+	{
+		"type": "db.kind",
+		"object": "com.palm.tasklist.eas:1",
+		"caller": "org.webosports.*",
+		"operations": {
+			"read": "allow"
+		}
+	}
+]

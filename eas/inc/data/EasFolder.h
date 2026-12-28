@@ -61,6 +61,11 @@ public:
     const std::string& GetSyncKey() const { return m_syncKey; }
     void SetSyncKey(const std::string& key) { m_syncKey = key; }
 
+    // "Favorite" folders are the ones the Email app surfaces in its unified /
+    // favorites view (the Inbox is favorited by default, as imap/pop do).
+    bool GetFavorite() const { return m_favorite; }
+    void SetFavorite(bool favorite) { m_favorite = favorite; }
+
     // Helpers
     std::string GetCollectionClass() const;
     bool IsEmailFolder() const;
@@ -75,6 +80,7 @@ private:
     std::string     m_displayName;
     EasFolderType::Type m_type;
     std::string     m_syncKey;
+    bool            m_favorite;
 };
 
 #endif /* EASFOLDER_H_ */

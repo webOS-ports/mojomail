@@ -73,7 +73,7 @@ public:
     {
         switch (m_currentTag) {
             case EasTagCode::Ping_Status:
-                m_cmd.m_status = static_cast<PingCommand::PingStatus>(atoi(text.c_str()));
+                m_cmd.m_status = atoi(text.c_str());
                 break;
 
             case EasTagCode::Ping_HeartbeatInterval:
@@ -84,8 +84,18 @@ public:
                 m_cmd.m_maxFolders = atoi(text.c_str());
                 break;
 
+            case EasTagCode::Ping_Folder:
+                // A changed folder: in the response the id is the text of
+                // <Folder> itself ([MS-ASCMD] 2.2.3.71.1); only the request has
+                // <Id> and <Class> inside it. Only <Id> was read here, so a
+                // real answer named no folder at all.
+                if (m_inFolders) {
+                    m_cmd.m_changedFolders.push_back(text);
+                }
+                break;
+
             case EasTagCode::Ping_Id:
-                // Folder ID in the changed folders list
+                // The same in the shape of the request, should a server use it
                 if (m_inFolders && m_inFolder) {
                     m_cmd.m_changedFolders.push_back(text);
                 }
@@ -111,6 +121,7 @@ private:
 PingCommand::PingCommand(EasClient& client)
     : EasNetworkCommand(client, EasCommandType::Ping)
     , m_heartbeatInterval(470)  // ~8 minutes default
+    , m_heartbeatAdjusted(false)
     , m_status(Status_NoChanges)
     , m_serverHeartbeat(0)
     , m_maxFolders(0)
@@ -133,8 +144,13 @@ void PingCommand::Run()
 {
     MojLogInfo(s_log, "Running Ping command with heartbeat=%d, folders=%zu",
                m_heartbeatInterval, m_folders.size());
+    if (m_cancelled) {
+        // Cancelled while it waited its turn (or between two requests): nothing
+        // is sent. Run() used to clear the flag here and send anyway.
+        Complete();
+        return;
+    }
     m_running = true;
-    m_cancelled = false;
 
     if (m_folders.empty()) {
         MojLogWarning(s_log, "No folders configured for Ping");
@@ -153,8 +169,22 @@ void PingCommand::Run()
 void PingCommand::Cancel()
 {
     MojLogInfo(s_log, "Cancelling Ping command");
-    m_cancelled = true;
-    EasCommand::Cancel();
+    // Stops the long poll as well: see EasNetworkCommand::AbortTransfer().
+    EasNetworkCommand::Cancel();
+}
+
+void PingCommand::Failure(MailError::ErrorCode error, const std::string& message)
+{
+    if (!m_cancelled) {
+        m_client.PingFailed(error, message);
+    }
+    EasNetworkCommand::Failure(error, message);
+}
+
+void PingCommand::HandleTransferAborted()
+{
+    MojLogInfo(s_log, "Ping was cancelled");
+    Complete();
 }
 
 void PingCommand::GeneratePingRequest(WbxmlEncoder& encoder)
@@ -197,10 +227,9 @@ void PingCommand::HandleHttpResponse(int statusCode,
     MojLogInfo(s_log, "Ping HTTP response: %d, body size: %zu",
                statusCode, body.size());
 
-    if (m_cancelled) {
-        MojLogInfo(s_log, "Ping was cancelled, ignoring response");
-        return;
-    }
+    // A cancelled Ping does not get here: its transfer's completion goes to
+    // HandleTransferAborted(). (The check that was here returned without
+    // Complete(), so a Ping stopped by StopPing() kept its slot for good.)
 
     if (statusCode != 200) {
         char msg[64];
@@ -216,8 +245,11 @@ void PingCommand::HandleHttpResponse(int statusCode,
         return;
     }
 
-    // Parse WBXML response
+    // Parse WBXML response. The status of an earlier answer (the request is
+    // sent a second time after status 5 or 6) must not stand in for one this
+    // answer does not have.
     m_changedFolders.clear();
+    m_status = 0;
     ResponseHandler handler(*this);
     WbxmlParser parser(handler);
 
@@ -233,7 +265,7 @@ void PingCommand::HandleHttpResponse(int statusCode,
 void PingCommand::ProcessPingResponse()
 {
     MojLogInfo(s_log, "Processing Ping response: status=%d, changedFolders=%zu",
-               static_cast<int>(m_status), m_changedFolders.size());
+               m_status, m_changedFolders.size());
 
     switch (m_status) {
         case Status_NoChanges:
@@ -256,7 +288,7 @@ void PingCommand::ProcessPingResponse()
 
         case Status_MissingParams:
         case Status_SyntaxError:
-            MojLogError(s_log, "Ping syntax/param error: %d", static_cast<int>(m_status));
+            MojLogError(s_log, "Ping syntax/param error: %d", m_status);
             Failure(MailError::INTERNAL_ERROR, "Ping request error");
             break;
 
@@ -264,11 +296,18 @@ void PingCommand::ProcessPingResponse()
             // Server wants us to use a different heartbeat interval
             MojLogInfo(s_log, "Server requested heartbeat change to %d seconds",
                        m_serverHeartbeat);
-            if (m_serverHeartbeat > 0) {
+            if (m_serverHeartbeat > 0 && !m_heartbeatAdjusted) {
+                // Ask again with the interval the server names, once, and have
+                // the client use it for the pings that follow. Without a usable
+                // interval, or when the server refuses its own, asking again
+                // would go round for ever: that fails the ping instead.
+                m_heartbeatAdjusted = true;
                 m_heartbeatInterval = m_serverHeartbeat;
+                m_client.PingHeartbeatChanged(m_serverHeartbeat);
+                Run();
+            } else {
+                Failure(MailError::INTERNAL_ERROR, "Ping heartbeat interval refused");
             }
-            // Retry with new heartbeat
-            Run();
             break;
 
         case Status_TooManyFolders:
@@ -295,7 +334,7 @@ void PingCommand::ProcessPingResponse()
             break;
 
         default:
-            MojLogWarning(s_log, "Unknown Ping status: %d", static_cast<int>(m_status));
+            MojLogWarning(s_log, "Unknown Ping status: %d", m_status);
             Failure(MailError::INTERNAL_ERROR, "Unknown Ping status");
             break;
     }

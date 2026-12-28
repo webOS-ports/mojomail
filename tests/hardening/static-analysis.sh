@@ -82,10 +82,11 @@ PY
 export WORK SRC CLANG_EXTRA
 
 SOURCES=$(cd "$SRC" && ls common/src/*.cpp common/src/*/*.cpp imap/src/*.cpp imap/src/*/*.cpp \
-	pop/src/*.cpp pop/src/*/*.cpp smtp/src/*.cpp smtp/src/*/*.cpp | grep -v "src/async/AsyncBuffer.cpp")
+	pop/src/*.cpp pop/src/*/*.cpp smtp/src/*.cpp smtp/src/*/*.cpp \
+	eas/src/*.cpp eas/src/*/*.cpp | grep -v "src/async/AsyncBuffer.cpp")
 # Only files the build compiles (the CMake files leave a few out).
 SOURCES=$(for f in $SOURCES; do grep -q "\"$SRC/$f\"" "$WORK/compile_commands.json" && echo "$f"; done)
-SRC_RE="^$SRC/(common|imap|pop|smtp)/(src|inc|include)/[^:]+"
+SRC_RE="^$SRC/(common|imap|pop|smtp|eas)/(src|inc|include)/[^:]+"
 : >"$WORK/findings.txt"
 : >"$WORK/analyzer-coverage.txt"
 

@@ -1,0 +1,13 @@
+{
+	"id": "com.palm.calendar.eas:1",
+	"owner": "com.palm.eas",
+	"extends": ["com.palm.calendar:1"],
+	"indexes": [
+		{
+			"name": "CalendarByAccount",
+			"props": [
+				{ "name": "accountId" }
+			]
+		}
+	]
+}

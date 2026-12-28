@@ -37,7 +37,9 @@ fail=0
 
 export ASAN_OPTIONS=detect_leaks=1:abort_on_error=1:detect_stack_use_after_return=1:fast_unwind_on_malloc=0:strict_string_checks=1
 export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
-export TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1
+# glib's own bookkeeping across threads, which it locks out of the sanitizer's
+# sight, is left out: see the file.
+export TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1:suppressions=$SRC/tests/hardening/tsan-suppressions.txt
 export G_SLICE=always-malloc G_DEBUG=gc-friendly
 
 # run <name> <build dir> [prefix...]: every component's suite

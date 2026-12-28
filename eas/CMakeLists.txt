@@ -17,13 +17,29 @@
 #
 # LICENSE@@@
 
-cmake_minimum_required(VERSION 2.8.7)
+cmake_minimum_required(VERSION 3.10)
 
 project(mojomail-eas CXX)
 
 include(webOS/webOS)
 webos_modules_init(1 0 0 QUALIFIER RC2)
 webos_component(1 0 0)
+
+# Sanitizers for the test and hardening harness (tests/hardening/ at the top
+# of the repository). Never on for an image build:
+#   cmake -DMOJ_SANITIZE=address,undefined ...
+set(MOJ_SANITIZE "" CACHE STRING
+    "Sanitizers, as -fsanitize= takes them (address,undefined or thread)")
+set(MOJ_NO_SANITIZE "" CACHE STRING
+    "Checks to leave out of MOJ_SANITIZE, as -fno-sanitize= takes them")
+if(MOJ_SANITIZE)
+    set(MOJ_SANITIZE_FLAGS -fsanitize=${MOJ_SANITIZE})
+    if(MOJ_NO_SANITIZE)
+        list(APPEND MOJ_SANITIZE_FLAGS -fno-sanitize=${MOJ_NO_SANITIZE})
+    endif()
+    add_compile_options(${MOJ_SANITIZE_FLAGS} -fno-omit-frame-pointer -fno-sanitize-recover=all)
+    link_libraries(${MOJ_SANITIZE_FLAGS})
+endif()
 
 webos_add_compiler_flags(ALL "-DMOJ_LINUX")
 webos_add_compiler_flags(ALL "-O -ggdb -Wuninitialized -Winit-self")
@@ -54,6 +70,19 @@ include_directories(${CJSON_INCLUDE_DIRS})
 webos_add_compiler_flags(ALL ${CJSON_CFLAGS})
 
 pkg_check_modules(EMAILCOMMON email-common)
+# Build against the email-common of this tree instead of the installed one: its
+# headers from ../common, its library from that component's build directory. For
+# working on the whole repository at once, and what the test harness does
+# (tests/hardening/). Mirrors imap/CMakeLists.txt.
+set(EMAILCOMMON_BUILD_DIR "" CACHE PATH
+    "Build directory of ../common to build against instead of the installed email-common")
+if(EMAILCOMMON_BUILD_DIR)
+    set(EMAILCOMMON_INCLUDE_DIRS ${PROJECT_SOURCE_DIR}/../common/include/public/email-common)
+    set(EMAILCOMMON_CFLAGS "")
+    # By its path: as -L/-l, the sysroot's -L (which comes first) won and the
+    # installed libemail-common was linked instead of this one.
+    set(EMAILCOMMON_LDFLAGS ${EMAILCOMMON_BUILD_DIR}/libemail-common.so)
+endif()
 include_directories(${EMAILCOMMON_INCLUDE_DIRS})
 webos_add_compiler_flags(ALL ${EMAILCOMMON_CFLAGS})
 
@@ -86,6 +115,9 @@ endif()
 # Source files
 aux_source_directory(src/activity activity_files)
 aux_source_directory(src/client client_files)
+# All command implementations (SyncCommand, FolderSyncCommand, GalSearchCommand, ...)
+# are collected here automatically — add new src/commands/*.cpp files to this dir and
+# they are compiled via ${commands_files} below; no explicit add_executable entry needed.
 aux_source_directory(src/commands commands_files)
 aux_source_directory(src/data data_files)
 aux_source_directory(src/exceptions exceptions_files)
@@ -93,7 +125,10 @@ aux_source_directory(src/protocol protocol_files)
 aux_source_directory(src/sync sync_files)
 aux_source_directory(src/wbxml wbxml_files)
 
-add_executable(mojomail-eas
+# Everything but main(), so the unit tests link the same objects (they supply
+# their own gtest main). main() and the crash handler live in src/EasMain.cpp,
+# which is NOT in this library. Mirrors imap's mojomail-imap-core.
+add_library(mojomail-eas-core OBJECT
     src/EasBusDispatcher.cpp
     src/EasConfig.cpp
     src/EasClient.cpp
@@ -109,6 +144,8 @@ add_executable(mojomail-eas
     ${wbxml_files}
 )
 
+add_executable(mojomail-eas src/EasMain.cpp $<TARGET_OBJECTS:mojomail-eas-core>)
+
 target_link_libraries(mojomail-eas
     ${GLIB2_LDFLAGS}
     ${DB8_LDFLAGS}
@@ -120,6 +157,14 @@ target_link_libraries(mojomail-eas
     ${OPENSSL_LDFLAGS}
     ${Boost_LIBRARIES}
 )
+
+# Unit tests in test/, off unless asked for. See tests/README.md at the top of
+# the repository.
+option(BUILD_TESTING "Build the unit tests in test/" OFF)
+if(BUILD_TESTING)
+    enable_testing()
+    add_subdirectory(test)
+endif()
 
 webos_build_program(NAME mojomail-eas)
 webos_build_system_bus_files()

@@ -12,7 +12,7 @@
 # library first on the run path), so a change to email-common is tested in
 # the services too.
 
-COMPONENTS="common imap pop smtp"
+COMPONENTS="common imap pop smtp eas"
 
 # moj_env <recipe workdir>
 moj_env() {

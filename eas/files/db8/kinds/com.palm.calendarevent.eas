@@ -1,0 +1,42 @@
+{
+	"id": "com.palm.calendarevent.eas:1",
+	"owner": "com.palm.eas",
+	"extends": ["com.palm.calendarevent:1"],
+	"indexes": [
+		{
+			"name": "EventByServer",
+			"props": [
+				{ "name": "folderId" },
+				{ "name": "serverId" }
+			]
+		},
+		{
+			"name": "EventByAccount",
+			"props": [
+				{ "name": "accountId" }
+			]
+		},
+		{
+			"name": "EventUpsync",
+			"props": [
+				{ "name": "calendarId" },
+				{ "name": "upsyncRev" }
+			],
+			"incDel": true
+		}
+	],
+	"revSets": [
+		{
+			"name": "upsyncRev",
+			"props": [
+				{ "name": "_del" },
+				{ "name": "subject" },
+				{ "name": "location" },
+				{ "name": "dtstart" },
+				{ "name": "dtend" },
+				{ "name": "allDay" },
+				{ "name": "note" }
+			]
+		}
+	]
+}

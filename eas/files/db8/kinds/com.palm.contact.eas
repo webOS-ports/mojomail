@@ -1,0 +1,43 @@
+{
+	"id": "com.palm.contact.eas:1",
+	"owner": "com.palm.eas",
+	"extends": ["com.palm.contact:1"],
+	"indexes": [
+		{
+			"name": "ContactByServer",
+			"props": [
+				{ "name": "folderId" },
+				{ "name": "serverId" }
+			]
+		},
+		{
+			"name": "ContactByAccount",
+			"props": [
+				{ "name": "accountId" }
+			]
+		},
+		{
+			"name": "ContactUpsync",
+			"props": [
+				{ "name": "accountId" },
+				{ "name": "upsyncRev" }
+			],
+			"incDel": true
+		}
+	],
+	"revSets": [
+		{
+			"name": "upsyncRev",
+			"props": [
+				{ "name": "_del" },
+				{ "name": "name" },
+				{ "name": "nickname" },
+				{ "name": "phoneNumbers" },
+				{ "name": "emails" },
+				{ "name": "addresses" },
+				{ "name": "note" },
+				{ "name": "organizations" }
+			]
+		}
+	]
+}

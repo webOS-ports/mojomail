@@ -32,10 +32,15 @@
  *
  * Protocol: [MS-ASHTTP] Section 2.2.3
  *
- * Response headers:
- *   MS-ASProtocolVersions: 2.0,2.1,2.5,12.0,12.1,14.0,14.1
+ * Response headers (example from Exchange Online, which advertises 16.1):
+ *   MS-ASProtocolVersions: 2.0,2.1,2.5,12.0,12.1,14.0,14.1,16.0,16.1
  *   MS-ASProtocolCommands: Sync,SendMail,SmartForward,...
- *   MS-Server-ActiveSync: 14.1
+ *   MS-Server-ActiveSync: 16.1
+ *
+ * GetPreferredVersion() selects the highest version we support from that
+ * list (16.1 first). Exchange Online blocks EAS below protocol 16.1 as of
+ * 2026-03-01, so negotiating 16.1 is required there; our Sync requests emit
+ * no <Class> element, which is the 16.x schema (it was optional in 14.x).
  */
 class OptionsCommand : public EasNetworkCommand
 {

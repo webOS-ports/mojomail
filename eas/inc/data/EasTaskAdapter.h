@@ -49,6 +49,12 @@ public:
      */
     static void SerializeToEas(const MojObject& dbObj, MojObject& easData);
 
+    /**
+     * Write a database object's fields as the children of an AirSync
+     * <ApplicationData> element (the body of a client <Add>/<Change>).
+     */
+    static void EncodeToWbxml(const MojObject& dbObj, class WbxmlEncoder& encoder);
+
 private:
     /**
      * Convert EAS date to timestamp
@@ -63,12 +69,12 @@ private:
     /**
      * Convert EAS importance to priority
      */
-    static std::string ConvertImportance(int importance);
+    static int ConvertImportance(int importance);
 
     /**
      * Convert priority to EAS importance
      */
-    static int ConvertPriority(const std::string& priority);
+    static int ConvertPriority(int priority);
 };
 
 #endif /* EASTASKADAPTER_H_ */

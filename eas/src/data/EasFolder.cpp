@@ -20,6 +20,7 @@
 
 EasFolder::EasFolder()
     : m_type(EasFolderType::Unknown)
+    , m_favorite(false)
 {
 }
 
@@ -65,6 +66,12 @@ MojErr EasFolder::FromDatabase(const MojObject& obj)
         m_type = static_cast<EasFolderType::Type>(intVal);
     }
 
+    // Preserve the favorite flag across reloads (defaults false if absent).
+    bool fav = false;
+    if (obj.get("favorite", fav)) {
+        m_favorite = fav;
+    }
+
     return MojErrNone;
 }
 
@@ -93,6 +100,9 @@ MojErr EasFolder::ToDatabase(MojObject& obj) const
     MojErrCheck(err);
     err = obj.putString("syncKey", m_syncKey.c_str());
     MojErrCheck(err);
+    // Surfaced in the Email app's unified/favorites view (Inbox defaults on).
+    err = obj.putBool("favorite", m_favorite);
+    MojErrCheck(err);
 
     return MojErrNone;
 }
@@ -114,8 +124,14 @@ std::string EasFolder::GetCollectionClass() const
 
         case EasFolderType::DefaultContacts:
         case EasFolderType::UserContacts:
-        case EasFolderType::RecipientCache:
             return "Contacts";
+
+        // The recipient information cache ("RI", type 19) is not a folder of
+        // contacts: Exchange Online answers a Contacts Sync of it with status
+        // 4, and a Ping that watches it comes back at once, every time. It has
+        // no class here, so it is neither synced nor watched.
+        case EasFolderType::RecipientCache:
+            return "";
 
         case EasFolderType::DefaultTasks:
         case EasFolderType::UserTasks:
@@ -154,8 +170,7 @@ bool EasFolder::IsCalendarFolder() const
 bool EasFolder::IsContactsFolder() const
 {
     return m_type == EasFolderType::DefaultContacts ||
-           m_type == EasFolderType::UserContacts ||
-           m_type == EasFolderType::RecipientCache;
+           m_type == EasFolderType::UserContacts;
 }
 
 bool EasFolder::IsTasksFolder() const
