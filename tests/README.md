@@ -212,7 +212,10 @@ Hardening (`hardening/`)
 - `mutation-check.py <corei7-64 workdir>`: shows the tests can fail. Each
   mutant puts back one of the bugs above, or breaks a behaviour a revived
   legacy suite pins, and has to be caught by a test, by ASan, or by a
-  timeout.
+  timeout. The tree as it is has to build and pass in all five components
+  first, and again at the end. A mutant in between is built and run only
+  where it can show: one in `common/` everywhere, one in a service in that
+  service.
 
 The Coccinelle rule `ref-then-erase.cocci` looks for the bug class behind
 the sync crash: a reference to a container element used after `erase()`.

@@ -13,6 +13,12 @@
 #
 # One copy and one build serve all mutants: each is applied, built
 # incrementally, run, and taken out again.
+#
+# The unmutated copy is built and run whole. A mutant is then built and run
+# only where it can show: one in email-common in all five components, since
+# the services are built against it, one in a service in that service alone
+# (no component uses another service's sources). What the mutant before it
+# changed is rebuilt along with it, so no build ever holds an old mutant.
 
 import argparse, os, shutil, subprocess, sys
 
@@ -20,6 +26,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--work", default=os.path.expanduser("~/claude-scratch/mojomail/mutants"))
 ap.add_argument("workdir")
 opts = ap.parse_args()
+# A line for each mutant as it is done, also into a log file
+sys.stdout.reconfigure(line_buffering=True)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -455,19 +463,28 @@ def sh(script, *args, **kw):
                           capture_output=True, text=True, **kw)
 
 
-def build():
-    r = sh('moj_env "$1"; SRC=$0; moj_host_runtimes "$2"; '
+def affected(path):
+    """The components a change to this file can reach, in build order."""
+    c = path.split("/", 1)[0]
+    if c not in COMPONENTS:
+        raise SystemExit("FAIL %s is in no component" % path)
+    return COMPONENTS if c == "common" else (c,)
+
+
+def build(components=COMPONENTS):
+    r = sh('moj_env "$1"; SRC=$0; COMPONENTS=$4; moj_host_runtimes "$2"; '
            'moj_build "$3" gcc address,undefined - "$2"',
-           opts.workdir, os.path.join(opts.work, "hostrt"), BUILD)
+           opts.workdir, os.path.join(opts.work, "hostrt"), BUILD,
+           " ".join(c for c in COMPONENTS if c in components))
     return r.returncode == 0, r.stdout + r.stderr
 
 
-def run_tests():
+def run_tests(components=COMPONENTS):
     env = dict(os.environ, ASAN_OPTIONS="detect_leaks=1:abort_on_error=1:fast_unwind_on_malloc=0",
                UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1", G_SLICE="always-malloc",
                DEBUGINFOD_URLS="")
     out, failed = "", False
-    for c in COMPONENTS:
+    for c in components:
         try:
             r = subprocess.run([os.path.join(BUILD, c, BINARY[c])], cwd=os.path.join(BUILD, c),
                                capture_output=True, text=True, env=env, timeout=120)
@@ -492,6 +509,7 @@ if failed:
 print("ok   unmutated tree passes")
 
 fail = False
+stale = ()  # the components whose build still holds the mutant before this one
 for name, path, old, new, catcher in MUTANTS:
     p = os.path.join(TREE, path)
     original = open(p).read()
@@ -500,13 +518,15 @@ for name, path, old, new, catcher in MUTANTS:
         fail = True
         continue
     open(p, "w").write(original.replace(old, new))
+    reach = affected(path)
     try:
-        ok, out = build()
+        ok, out = build(set(reach) | set(stale))
+        stale = reach
         if not ok:
             print("FAIL %-36s does not build:\n%s" % (name, out[-2000:]))
             fail = True
             continue
-        failed, out = run_tests()
+        failed, out = run_tests(reach)
         if not failed:
             print("FAIL %-36s survived: no test failed" % name)
             fail = True
@@ -517,6 +537,10 @@ for name, path, old, new, catcher in MUTANTS:
     finally:
         open(p, "w").write(original)
 
-# The last mutant's build has to go before the tree is used again
+# The last mutant's build has to go before the tree is used again, and what
+# is left has to be the tree that passed at the start
 ok, _ = build()
-sys.exit(1 if fail or not ok else 0)
+failed, out = run_tests() if ok else (True, "")
+if failed:
+    print("FAIL the tree does not pass after the last mutant was taken out:\n" + out[-3000:])
+sys.exit(1 if fail or not ok or failed else 0)
