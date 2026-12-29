@@ -35,7 +35,8 @@
 				{ "name": "dtstart" },
 				{ "name": "dtend" },
 				{ "name": "allDay" },
-				{ "name": "note" }
+				{ "name": "note" },
+				{ "name": "alarm" }
 			]
 		}
 	]

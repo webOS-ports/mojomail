@@ -195,6 +195,22 @@ MUTANTS = [
     ("eas-task-markup-note-uploaded", "eas/src/data/EasTaskAdapter.cpp",
      "        !IsMarkup(note)) {", "        true) {",
      "EasPimEncoderTest.TaskFallsBackToSummaryAndSkipsMarkup"),
+    # What a calendar event takes from the server: a reminder of 0 minutes is
+    # one at the start time, an HTML body becomes the text the Calendar app
+    # shows, and that text is not sent back as the event's body unless it was
+    # edited on the phone.
+    ("eas-event-reminder-at-start-dropped", "eas/src/data/EasEventAdapter.cpp",
+     'easData.get("reminder", reminder) && reminder >= 0) {', 'easData.get("reminder", reminder) && reminder > 0) {',
+     "EasPimEncoderTest.ServerReminderBecomesAppAlarm"),
+    ("eas-event-html-body-kept", "eas/src/data/EasEventAdapter.cpp",
+     "        if (bodyType == 2 || IsHtmlBody(note)) {", "        if (false) {",
+     "EasPimEncoderTest.HtmlBodyBecomesText"),
+    ("eas-event-server-note-sent-back", "eas/src/data/EasEventAdapter.cpp",
+     "                    NoteSum(std::string(note.data(), note.length())) == sum.data();", "                    false;",
+     "EasPimEncoderTest.NoteFromTheServerIsNotSentBackUnlessEdited"),
+    ("eas-reminder-text-taken-for-zero", SC,
+     'if (!text.empty() && text.find_first_not_of("0123456789") == std::string::npos) {', "if (true) {",
+     "SyncDownloadCalendarTest.ReminderAtStartTimeAndHtmlBody"),
     # The Sync upload flow, driven against a fake database and server. What
     # each rule is for is in the commit that added the upload: all of them
     # were found against Exchange Online.

@@ -541,6 +541,41 @@ TEST(SyncDownloadEmailTest, MessageIsStoredWithItsHeadersAndAttachments)
 	EXPECT_EQ(1, f.client->CompleteCount());
 }
 
+// A reminder of 0 minutes is one at the start time; a Reminder that is empty
+// or no number is none. And a body that comes as HTML is stored as text.
+TEST(SyncDownloadCalendarTest, ReminderAtStartTimeAndHtmlBody)
+{
+	SyncFixture f("Calendar");
+	f.AddFolder(-1);
+
+	const SyncReply::AppData html = [](WbxmlEncoder& e) {
+		e.Text(EasTagCode::Calendar_Subject, "At start");
+		e.Text(EasTagCode::Calendar_Reminder, "0");
+		e.StartTag(EasTagCode::AirSyncBase_Body);
+		e.Text(EasTagCode::AirSyncBase_Type, "2");
+		e.Text(EasTagCode::AirSyncBase_Data, "<html><body><p>Agenda</p><p>Room&nbsp;A</p></body></html>");
+		e.EndTag(EasTagCode::AirSyncBase_Body);
+	};
+	f.Sync("K1", Once(SyncReply().Key("K2").Add("s-1", html)
+									 .Add("s-2", Field(EasTagCode::Calendar_Subject, "Junk")
+											   + Field(EasTagCode::Calendar_Reminder, "soon"))
+									 .Add("s-3", Field(EasTagCode::Calendar_Subject, "None"))));
+
+	const MojObject row = RowByServerId(f, "s-1");
+	MojObject id;
+	ASSERT_TRUE(row.get("_id", id));
+	EXPECT_EQ("Agenda\nRoom A", f.db->String(id, "note"));
+	MojObject alarms, alarm, trigger;
+	ASSERT_TRUE(row.get("alarm", alarms) && alarms.at(0, alarm) && alarm.get("alarmTrigger", trigger));
+	MojString value;
+	bool found = false;
+	ASSERT_EQ(MojErrNone, trigger.get("value", value, found));
+	EXPECT_STREQ("-PT0M", value.data());
+
+	EXPECT_FALSE(RowByServerId(f, "s-2").contains("alarm"));
+	EXPECT_FALSE(RowByServerId(f, "s-3").contains("alarm"));
+}
+
 TEST(SyncDownloadCalendarTest, EventIsStoredUnderTheAccountsCalendar)
 {
 	SyncFixture f("Calendar");

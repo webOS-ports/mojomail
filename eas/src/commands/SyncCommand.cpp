@@ -614,7 +614,11 @@ private:
                 m_currentItem.putString("uid", text.c_str());
                 break;
             case EasTagCode::Calendar_Reminder:
-                m_currentItem.putInt("reminder", atoi(text.c_str()));
+                // 0 is a reminder at the start time, so text that is no number
+                // must not pass for one.
+                if (!text.empty() && text.find_first_not_of("0123456789") == std::string::npos) {
+                    m_currentItem.putInt("reminder", atoi(text.c_str()));
+                }
                 break;
             case EasTagCode::Calendar_Category:
                 m_categories.pushString(text.c_str());

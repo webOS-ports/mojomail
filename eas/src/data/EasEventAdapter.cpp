@@ -19,12 +19,15 @@
 #include "data/EasEventAdapter.h"
 #include "wbxml/WbxmlEncoder.h"
 #include "wbxml/EasTagCode.h"
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <cstring>
 
 const char* const EasEventAdapter::EAS_EVENT_KIND = "com.palm.calendarevent.eas:1";
 const char* const EasEventAdapter::SERVER_ID = "serverId";
+const char* const EasEventAdapter::NOTE_SUM = "easNoteSum";
 
 EasEventAdapter::EasEventAdapter()
 {
@@ -126,7 +129,426 @@ int AlarmMinutesBefore(const MojObject& alarm)
     return static_cast<int>(minutes);
 }
 
+bool IsSpace(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f';
+}
+
+char Lower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+// A body that is an HTML document or fragment: it opens with a tag and closes
+// one somewhere. "<https://example.org> see this" is plain text.
+bool IsHtmlBody(const std::string& text)
+{
+    size_t i = 0;
+    while (i < text.size() && IsSpace(text[i])) {
+        ++i;
+    }
+    if (i + 1 >= text.size() || text[i] != '<') {
+        return false;
+    }
+    const char next = Lower(text[i + 1]);
+    if (next != '!' && (next < 'a' || next > 'z')) {
+        return false;
+    }
+    return text.find("</", i) != std::string::npos;
+}
+
+void AppendUtf8(std::string& out, unsigned long cp)
+{
+    if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+        return;
+    }
+    if (cp < 0x80) {
+        out += static_cast<char>(cp);
+    } else if (cp < 0x800) {
+        out += static_cast<char>(0xC0 | (cp >> 6));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        out += static_cast<char>(0xE0 | (cp >> 12));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+        out += static_cast<char>(0xF0 | (cp >> 18));
+        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+}
+
+struct NamedEntity
+{
+    const char*   name;
+    unsigned long codePoint;
+};
+
+const NamedEntity kEntities[] = {
+    { "amp", '&' }, { "lt", '<' }, { "gt", '>' }, { "quot", '"' }, { "apos", '\'' },
+    { "nbsp", ' ' }, { "ndash", 0x2013 }, { "mdash", 0x2014 }, { "hellip", 0x2026 },
+    { "lsquo", 0x2018 }, { "rsquo", 0x2019 }, { "ldquo", 0x201C }, { "rdquo", 0x201D },
+    { "bull", 0x2022 }, { "middot", 0xB7 }, { "copy", 0xA9 }, { "reg", 0xAE },
+    { "trade", 0x2122 }, { "euro", 0x20AC }, { "pound", 0xA3 }, { "deg", 0xB0 },
+    { "laquo", 0xAB }, { "raquo", 0xBB }
+};
+
+// Decodes the character reference that starts at text[pos] ('&') into out and
+// returns the position after it; one it does not know stays as it is written.
+size_t DecodeEntity(const std::string& text, size_t pos, std::string& out)
+{
+    const size_t semi = text.find(';', pos);
+    if (semi == std::string::npos || semi - pos < 2 || semi - pos > 10) {
+        out += '&';
+        return pos + 1;
+    }
+    const std::string name = text.substr(pos + 1, semi - pos - 1);
+    if (name[0] == '#') {
+        const bool hex = name.size() > 1 && (name[1] == 'x' || name[1] == 'X');
+        const char* digits = name.c_str() + (hex ? 2 : 1);
+        char* end = NULL;
+        const unsigned long cp = strtoul(digits, &end, hex ? 16 : 10);
+        if (*digits == '\0' || *end != '\0') {
+            out += '&';
+            return pos + 1;
+        }
+        // A no-break space is a space in a plain-text note.
+        AppendUtf8(out, cp == 0xA0 ? ' ' : cp);
+        return semi + 1;
+    }
+    for (size_t i = 0; i < sizeof(kEntities) / sizeof(kEntities[0]); ++i) {
+        if (name == kEntities[i].name) {
+            AppendUtf8(out, kEntities[i].codePoint);
+            return semi + 1;
+        }
+    }
+    out += '&';
+    return pos + 1;
+}
+
+std::string DecodeEntities(const std::string& text)
+{
+    std::string out;
+    size_t i = 0;
+    while (i < text.size()) {
+        if (text[i] == '&') {
+            i = DecodeEntity(text, i, out);
+        } else {
+            out += text[i++];
+        }
+    }
+    return out;
+}
+
+// The position of the '>' that closes the tag opening at text[pos], which may
+// have a '>' inside a quoted attribute; npos when the tag is never closed.
+size_t TagEnd(const std::string& text, size_t pos)
+{
+    char quote = '\0';
+    for (size_t i = pos + 1; i < text.size(); ++i) {
+        const char c = text[i];
+        if (quote) {
+            if (c == quote) {
+                quote = '\0';
+            }
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '>') {
+            return i;
+        }
+    }
+    return std::string::npos;
+}
+
+// The value of an attribute of a tag ("a href=... title=..."), entities decoded.
+std::string AttributeValue(const std::string& tag, const std::string& name)
+{
+    const size_t nameLen = name.size();
+    size_t i = 0;
+    while (i < tag.size() && !IsSpace(tag[i])) {          // the tag's name
+        ++i;
+    }
+    while (i < tag.size()) {
+        while (i < tag.size() && IsSpace(tag[i])) {
+            ++i;
+        }
+        const size_t start = i;
+        while (i < tag.size() && !IsSpace(tag[i]) && tag[i] != '=') {
+            ++i;
+        }
+        if (i == start) {
+            ++i;                                           // a "=" with no name before it
+            continue;
+        }
+        bool match = (i - start == nameLen);
+        for (size_t k = 0; match && k < nameLen; ++k) {
+            match = (Lower(tag[start + k]) == name[k]);
+        }
+        while (i < tag.size() && IsSpace(tag[i])) {
+            ++i;
+        }
+        if (i >= tag.size() || tag[i] != '=') {
+            continue;                                      // an attribute without a value; the next one follows
+        }
+        ++i;
+        while (i < tag.size() && IsSpace(tag[i])) {
+            ++i;
+        }
+        size_t valueStart = i;
+        size_t valueEnd;
+        if (i < tag.size() && (tag[i] == '"' || tag[i] == '\'')) {
+            valueStart = i + 1;
+            valueEnd = tag.find(tag[i], valueStart);
+            if (valueEnd == std::string::npos) {
+                valueEnd = tag.size();
+            }
+            i = std::min(valueEnd + 1, tag.size());     // past the closing quote
+        } else {
+            while (i < tag.size() && !IsSpace(tag[i])) {
+                ++i;
+            }
+            valueEnd = i;
+        }
+        if (match) {
+            return DecodeEntities(tag.substr(valueStart, valueEnd - valueStart));
+        }
+    }
+    return std::string();
+}
+
+bool IsOneOf(const std::string& name, const char* const* list, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        if (name == list[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Elements whose content is not text of the document.
+const char* const kSkippedElements[] = { "head", "style", "script", "title" };
+// Elements that start and end on a line of their own.
+const char* const kBlockElements[] = {
+    "p", "div", "tr", "li", "ul", "ol", "table", "blockquote", "hr", "pre",
+    "h1", "h2", "h3", "h4", "h5", "h6"
+};
+
+// Ends the line being written. A line that holds nothing but a no-break space
+// (the only way a space gets to the start of one) is an empty line that was
+// meant: "<p>&nbsp;</p>".
+void EndLine(std::string& out)
+{
+    bool spaces = false;
+    while (!out.empty() && out[out.size() - 1] == ' ') {
+        out.erase(out.size() - 1);
+        spaces = true;
+    }
+    if (out.empty() ? spaces : (out[out.size() - 1] != '\n' || spaces)) {
+        out += '\n';
+    }
+}
+
+std::string Trimmed(const std::string& text)
+{
+    size_t start = 0;
+    size_t end = text.size();
+    while (start < end && IsSpace(text[start])) {
+        ++start;
+    }
+    while (end > start && IsSpace(text[end - 1])) {
+        --end;
+    }
+    return text.substr(start, end - start);
+}
+
 }  // namespace
+
+std::string EasEventAdapter::HtmlToText(const std::string& html)
+{
+    std::string out;
+    bool space = false;             // white space seen since the last character
+    std::string href;               // of the <a> that is open
+    size_t anchorStart = 0;
+    bool inAnchor = false;
+
+    size_t i = 0;
+    while (i < html.size()) {
+        const char c = html[i];
+        if (c == '<' && html.compare(i, 4, "<!--") == 0) {
+            const size_t close = html.find("-->", i + 4);
+            i = (close == std::string::npos) ? html.size() : close + 3;
+            continue;
+        }
+        const size_t tagEnd = (c == '<') ? TagEnd(html, i) : std::string::npos;
+        if (c == '<' && tagEnd != std::string::npos &&
+            (html[i + 1] == '/' || html[i + 1] == '!' || html[i + 1] == '?' ||
+             (Lower(html[i + 1]) >= 'a' && Lower(html[i + 1]) <= 'z'))) {
+            const bool closing = (html[i + 1] == '/');
+            const std::string tag = html.substr(i + (closing ? 2 : 1), tagEnd - i - (closing ? 2 : 1));
+            std::string name;
+            for (size_t k = 0; k < tag.size() && !IsSpace(tag[k]) && tag[k] != '/'; ++k) {
+                name += Lower(tag[k]);
+            }
+            i = tagEnd + 1;
+
+            if (!closing && IsOneOf(name, kSkippedElements,
+                                    sizeof(kSkippedElements) / sizeof(kSkippedElements[0]))) {
+                // Skip to the element's end tag; one that never closes ends the text.
+                size_t close = i;
+                for (;;) {
+                    close = html.find("</", close);
+                    if (close == std::string::npos) {
+                        break;
+                    }
+                    bool same = (close + 2 + name.size() <= html.size());
+                    for (size_t k = 0; same && k < name.size(); ++k) {
+                        same = (Lower(html[close + 2 + k]) == name[k]);
+                    }
+                    if (same) {
+                        break;
+                    }
+                    close += 2;
+                }
+                const size_t end = (close == std::string::npos) ? std::string::npos
+                                                                 : html.find('>', close);
+                i = (end == std::string::npos) ? html.size() : end + 1;
+            } else if (name == "br") {
+                while (!out.empty() && out[out.size() - 1] == ' ') {
+                    out.erase(out.size() - 1);
+                }
+                out += '\n';
+                space = false;
+            } else if (IsOneOf(name, kBlockElements,
+                               sizeof(kBlockElements) / sizeof(kBlockElements[0]))) {
+                EndLine(out);
+                space = false;
+            } else if (name == "td" || name == "th") {
+                if (closing) {
+                    space = true;
+                }
+            } else if (name == "a") {
+                if (!closing) {
+                    href = AttributeValue(tag, "href");
+                    inAnchor = true;
+                    if (space && !out.empty() && out[out.size() - 1] != '\n') {
+                        out += ' ';
+                    }
+                    space = false;
+                    anchorStart = out.size();
+                } else if (inAnchor) {
+                    inAnchor = false;
+                    // The form of Exchange's own conversion to text: Label<url>,
+                    // and the address alone where it is its own label.
+                    const std::string label = Trimmed(out.substr(std::min(anchorStart, out.size())));
+                    if (!href.empty() && href[0] != '#' && label != href) {
+                        if (label.empty()) {
+                            out += href;
+                        } else {
+                            out += '<';
+                            out += href;
+                            out += '>';
+                        }
+                    }
+                    href.clear();
+                }
+            } else if (name == "img" && !closing) {
+                const std::string alt = Trimmed(AttributeValue(tag, "alt"));
+                if (!alt.empty()) {
+                    if (space && !out.empty() && out[out.size() - 1] != '\n') {
+                        out += ' ';
+                    }
+                    space = false;
+                    out += '[';
+                    out += alt;
+                    out += ']';
+                }
+            }
+            continue;
+        }
+        if (IsSpace(c)) {
+            space = true;
+            ++i;
+            continue;
+        }
+        std::string piece;
+        if (c == '&') {
+            i = DecodeEntity(html, i, piece);
+        } else {
+            piece += c;
+            ++i;
+        }
+        if (piece == " ") {             // &nbsp;
+            space = true;
+            if (out.empty() || out[out.size() - 1] == '\n') {
+                out += ' ';             // keeps an otherwise empty paragraph as a blank line
+                space = false;
+            }
+            continue;
+        }
+        if (space && !out.empty() && out[out.size() - 1] != '\n' && out[out.size() - 1] != ' ') {
+            out += ' ';
+        }
+        space = false;
+        out += piece;
+    }
+
+    // No spaces at the end of a line, at most one empty line in a row, none
+    // at either end.
+    std::string tidy;
+    size_t newlines = 0;
+    for (size_t k = 0; k < out.size(); ++k) {
+        if (out[k] == '\n') {
+            while (!tidy.empty() && tidy[tidy.size() - 1] == ' ') {
+                tidy.erase(tidy.size() - 1);
+            }
+            if (++newlines <= 2 && !tidy.empty()) {
+                tidy += '\n';
+            }
+        } else {
+            if (out[k] != ' ') {
+                newlines = 0;
+            }
+            tidy += out[k];
+        }
+    }
+    return Trimmed(tidy);
+}
+
+std::string EasEventAdapter::NoteSum(const std::string& note)
+{
+    // FNV-1a, 64 bit, over the note with every run of white space as one
+    // space and none at either end. The Calendar app's editor hands a note back
+    // through a rich text field whenever the event is edited, which leaves the
+    // words alone but not the line ends and the spacing.
+    unsigned long long hash = 14695981039346656037ULL;
+    bool space = false;
+    bool any = false;
+    for (size_t i = 0; i < note.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(note[i]);
+        const bool nbsp = (c == 0xC2 && i + 1 < note.size() &&
+                           static_cast<unsigned char>(note[i + 1]) == 0xA0);
+        if (nbsp) {
+            ++i;
+        }
+        if (nbsp || IsSpace(static_cast<char>(c))) {
+            space = true;
+            continue;
+        }
+        if (space && any) {
+            hash ^= static_cast<unsigned char>(' ');
+            hash *= 1099511628211ULL;
+        }
+        space = false;
+        any = true;
+        hash ^= c;
+        hash *= 1099511628211ULL;
+    }
+    char buf[17];
+    snprintf(buf, sizeof(buf), "%016llx", hash);
+    return buf;
+}
 
 void EasEventAdapter::ParseFromEas(const MojObject& easData, MojObject& dbObj)
 {
@@ -203,9 +625,20 @@ void EasEventAdapter::ParseFromEas(const MojObject& easData, MojObject& dbObj)
     }
 
     // Description/notes
+    // The apps show and edit a note as plain text. Plain text is what the Sync
+    // asks for, but a body can still arrive as HTML.
     MojString body;
     if (easData.get("body", body, found) == MojErrNone && found) {
-        dbObj.putString("note", body.data());
+        std::string note(body.data(), body.length());
+        MojInt64 bodyType = 1;
+        easData.get("bodyType", bodyType);
+        if (bodyType == 2 || IsHtmlBody(note)) {
+            note = HtmlToText(note);
+        }
+        dbObj.putString("note", note.c_str());
+        // What the server has, so that EncodeToWbxml() can tell a note that was
+        // edited here from one that only came down.
+        dbObj.putString(NOTE_SUM, NoteSum(note).c_str());
     }
 
     // Organizer
@@ -227,14 +660,16 @@ void EasEventAdapter::ParseFromEas(const MojObject& easData, MojObject& dbObj)
 
     // Reminder (in minutes before event)
     MojInt64 reminder = 0;
-    if (easData.get("reminder", reminder) && reminder > 0) {
+    if (easData.get("reminder", reminder) && reminder >= 0) {
         // The Calendar app's form: an ISO 8601 duration before the start.
         // Whole days and hours are written the way the app's own choices are
         // ("-P1D", "-PT1H"), or its editor shows them as a custom value.
         char duration[32];
         const MojInt64 day = 1440;      // minutes
         const MojInt64 week = 7 * day;
-        if (reminder % week == 0) {
+        if (reminder == 0) {
+            snprintf(duration, sizeof(duration), "-PT0M");     // "At start time"
+        } else if (reminder % week == 0) {
             snprintf(duration, sizeof(duration), "-P%lldW", static_cast<long long>(reminder / week));
         } else if (reminder % day == 0) {
             snprintf(duration, sizeof(duration), "-P%lldD", static_cast<long long>(reminder / day));
@@ -628,8 +1063,18 @@ void EasEventAdapter::EncodeToWbxml(const MojObject& dbObj, WbxmlEncoder& encode
     }
     encoder.TextInt(EasTagCode::Calendar_AllDayEvent, allDay ? 1 : 0);
 
+    // A note goes up when it was written or edited here. One that is still what
+    // the server sent stays out: the server keeps the body it has, which for a
+    // meeting is the formatted invitation this plain text was made from.
     MojString note;
-    if (dbObj.get("note", note, found) == MojErrNone && found && !note.empty() &&
+    bool unchanged = false;
+    if (!isAdd && dbObj.get("note", note, found) == MojErrNone && found) {
+        MojString sum;
+        bool haveSum = false;
+        unchanged = dbObj.get(NOTE_SUM, sum, haveSum) == MojErrNone && haveSum &&
+                    NoteSum(std::string(note.data(), note.length())) == sum.data();
+    }
+    if (!unchanged && dbObj.get("note", note, found) == MojErrNone && found && !note.empty() &&
         !LooksLikeHtml(note)) {
         encoder.StartTag(EasTagCode::AirSyncBase_Body);
         encoder.TextInt(EasTagCode::AirSyncBase_Type, 1);

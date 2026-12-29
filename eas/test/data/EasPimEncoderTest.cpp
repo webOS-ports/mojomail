@@ -365,7 +365,154 @@ TEST(EasPimEncoderTest, ServerReminderBecomesAppAlarm)
     EXPECT_EQ("-PT90M", AlarmValueFor(90));
     EXPECT_EQ("-P1D", AlarmValueFor(1440));
     EXPECT_EQ("-P1W", AlarmValueFor(10080));
-    EXPECT_EQ("(none)", AlarmValueFor(0));
+    // 0 minutes is the Calendar app's "At start time", not "no reminder".
+    EXPECT_EQ("-PT0M", AlarmValueFor(0));
+    EXPECT_EQ("(none)", AlarmValueFor(-1));
+
+    MojObject row;
+    EasEventAdapter::ParseFromEas(FromJson("{\"subject\":\"No reminder\"}"), row);
+    EXPECT_FALSE(row.contains("alarm"));
+}
+
+namespace {
+
+std::string NoteFor(const char* body, int bodyType)
+{
+    MojObject eas;
+    eas.putString("body", body);
+    eas.putInt("bodyType", bodyType);
+    MojObject row;
+    EasEventAdapter::ParseFromEas(eas, row);
+    MojString note;
+    bool found = false;
+    EXPECT_EQ(MojErrNone, row.get("note", note, found));
+    EXPECT_TRUE(found);
+    return found ? std::string(note.data()) : std::string("(none)");
+}
+
+}  // namespace
+
+// The apps show a note as plain text, so a body that arrives as HTML is
+// stored as its text.
+TEST(EasPimEncoderTest, HtmlBodyBecomesText)
+{
+    EXPECT_EQ("Hello world", NoteFor("<html><body><p>Hello\r\n   <b>world</b></p></body></html>", 2));
+    // Head, style, script and comments are no text.
+    EXPECT_EQ("Body",
+              NoteFor("<html><head><title>T</title><STYLE><!-- p { x: \"</b>\" } --></STYLE></head>"
+                      "<!-- converted from text --><body><script>var a = '<p>';</script>Body</body></html>", 2));
+    // A line per paragraph, <br> and row; an empty paragraph is an empty line,
+    // and there is never more than one in a row.
+    EXPECT_EQ("one\ntwo\n\nthree\nfour",
+              NoteFor("<div><p>one</p><p>two</p><p>&nbsp;</p><p>&nbsp;</p><p>three<br>four</p></div>", 2));
+    EXPECT_EQ("a b\nc d", NoteFor("<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>", 2));
+    // A character outside the basic plane, and spaces that end a line or a link's name.
+    EXPECT_EQ("ok \xF0\x9F\x98\x80", NoteFor("<p>ok &#x1F600;</p>", 2));
+    EXPECT_EQ("a\nb\nc", NoteFor("<div>a <br>b <span> </span></div><div>c</div>", 2));
+    EXPECT_EQ("name<http://example.org/>", NoteFor("<p><a href=\"http://example.org/\"> name </a></p>", 2));
+    // A tag whose quote never closes is no tag: it stays as it is, and takes no text with it.
+    EXPECT_EQ("<a x\"y href=http://example.org/>label after",
+              NoteFor("<p><a x\"y href=http://example.org/>label</a> after</p>", 2));
+    EXPECT_EQ("<img alt=\"pic after", NoteFor("<p><img alt=\"pic after</p>", 2));
+    // An attribute without a value does not hide the one after it.
+    EXPECT_EQ("[x]", NoteFor("<p><img src=a\"b c\" alt=x></p>", 2));
+    EXPECT_EQ("[x] name<http://example.org/>",
+              NoteFor("<p><img hidden alt=x> <a download href=\"http://example.org/\" =y>name</a></p>", 2));
+    EXPECT_EQ("[x]", NoteFor("<img alt = x >", 2));
+    EXPECT_EQ("[x]", NoteFor("<img =y alt=x>", 2));
+    EXPECT_EQ("text", NoteFor("<p><img alt><img alt=>text</p>", 2));
+    // A link keeps its address, in the form of Exchange's own text bodies.
+    EXPECT_EQ("Join: https://teams.example/meet/1?p=a&b=c",
+              NoteFor("<p>Join: <a href=\"https://teams.example/meet/1?p=a&amp;b=c\" title=\"x > y\">"
+                      "<span>https://teams.example/meet/1?p=a&amp;b=c</span></a></p>", 2));
+    EXPECT_EQ("Need help?<https://aka.example/help> | Options<https://teams.example/o?a=1&b=2>",
+              NoteFor("<a href='https://aka.example/help'>Need help?</a> | "
+                      "<A HREF=https://teams.example/o?a=1&amp;b=2>Options</A>", 2));
+    EXPECT_EQ("top https://example.org/", NoteFor("<a href=\"#top\">top</a> <a href=\"https://example.org/\"></a>", 2));
+    EXPECT_EQ("[Company Logo]", NoteFor("<p><img src=\"cid:1\" alt=\"Company Logo\"></p>", 2));
+    // Character references, known and not.
+    EXPECT_EQ("a < b & c > \"d\" \xE2\x82\xAC \xC3\xA9 \xE2\x80\x93 &bogus; &#xZZ; & x",
+              NoteFor("<p>a &lt; b &amp; c &gt; &quot;d&quot; &euro; &#233; &#x2013; &bogus; &#xZZ; & x</p>", 2));
+    EXPECT_EQ("", NoteFor("<p>&#0;&#xD800;&#x110000;</p>", 2));
+    // Exchange's HTML for an event without a body.
+    EXPECT_EQ("", NoteFor("<html><head><meta name=\"Generator\" content=\"Microsoft Exchange Server\">\r\n"
+                          "<!-- converted from text --><style><!-- .EmailQuote { margin-left: 1pt; } --></style></head>\r\n"
+                          "<body>\r\n<font size=\"2\"><span style=\"font-size:11pt;\"><div class=\"PlainText\">&nbsp;</div>"
+                          "</span></font>\r\n</body>\r\n</html>\r\n", 2));
+    // Markup that is cut off ends the text; it is not read past its end.
+    EXPECT_EQ("cut", NoteFor("<p>cut</p><style>p {", 2));
+    EXPECT_EQ("cut", NoteFor("<p>cut</p><!-- never closed", 2));
+    EXPECT_EQ("cut <a href=\"x", NoteFor("<p>cut <a href=\"x", 2));
+    EXPECT_EQ("a", NoteFor("<p>a<b</p>", 2));
+    EXPECT_EQ("a < b", NoteFor("<p>a < b</p>", 2));
+    EXPECT_EQ("[x] [y z]", NoteFor("<img alt=x src='a\"b' > <img src=\"c\" width=1 ALT = 'y z'/><img alt=\"\"><img>", 2));
+    EXPECT_EQ("", NoteFor("", 2));
+    EXPECT_EQ("<", NoteFor("<", 2));
+    EXPECT_EQ("x", NoteFor("<a href=>x</a><a href>", 2));
+}
+
+// HTML that comes down although plain text was asked for is converted too;
+// plain text is left as it is, also where it opens with an address in brackets.
+TEST(EasPimEncoderTest, BodyIsTakenForHtmlByWhatItHolds)
+{
+    EXPECT_EQ("x", NoteFor("\r\n <html><body>x</body></html>", 1));
+    EXPECT_EQ("x", NoteFor("<!DOCTYPE html><html><body>x</body></html>", 1));
+    EXPECT_EQ("<https://example.org/a> see this", NoteFor("<https://example.org/a> see this", 1));
+    EXPECT_EQ("a < b\r\n  c &amp; d", NoteFor("a < b\r\n  c &amp; d", 1));
+    EXPECT_EQ("<3", NoteFor("<3", 1));
+}
+
+// Editing an event here must not replace the body on the server (for a
+// meeting, the formatted invitation) with the plain text made from it. Only a
+// note that was written or changed here goes up.
+TEST(EasPimEncoderTest, NoteFromTheServerIsNotSentBackUnlessEdited)
+{
+    MojObject eas;
+    eas.putString("body", "<p>Agenda</p><p><a href=\"https://example.org/\">Join</a></p>");
+    eas.putInt("bodyType", 2);
+    MojObject row = FromJson(kEvent);
+    EasEventAdapter::ParseFromEas(eas, row);
+    row.putString("subject", "Moved");
+
+    Recorder unchanged;
+    Encode(EventEncoder(row, 16.1, false), unchanged);
+    EXPECT_FALSE(unchanged.Has(EasTagCode::AirSyncBase_Body));
+    EXPECT_EQ("Moved", unchanged.TextOf(EasTagCode::Calendar_Subject));
+
+    row.putString("note", "Agenda, and bring a laptop");
+    Recorder edited;
+    Encode(EventEncoder(row, 16.1, false), edited);
+    ASSERT_TRUE(edited.Has(EasTagCode::AirSyncBase_Body));
+    EXPECT_EQ("1", edited.TextOf(EasTagCode::AirSyncBase_Type));
+    EXPECT_EQ("Agenda, and bring a laptop", edited.TextOf(EasTagCode::AirSyncBase_Data));
+
+    // A note without a checksum was written here (or stored by an earlier
+    // build), and a new event has nothing on the server to keep.
+    Recorder local;
+    Encode(EventEncoder(FromJson(kEvent), 16.1, false), local);
+    EXPECT_EQ("bring laptop", local.TextOf(EasTagCode::AirSyncBase_Data));
+    MojObject added = FromJson(kEvent);
+    added.putString(EasEventAdapter::NOTE_SUM, EasEventAdapter::NoteSum("bring laptop").c_str());
+    Recorder add;
+    Encode(EventEncoder(added, 16.1, true), add);
+    EXPECT_EQ("bring laptop", add.TextOf(EasTagCode::AirSyncBase_Data));
+    Recorder kept;
+    Encode(EventEncoder(added, 16.1, false), kept);
+    EXPECT_FALSE(kept.Has(EasTagCode::AirSyncBase_Body));
+}
+
+TEST(EasPimEncoderTest, NoteSumTellsNotesApart)
+{
+    EXPECT_EQ(16u, EasEventAdapter::NoteSum("").size());
+    EXPECT_EQ(EasEventAdapter::NoteSum("abc"), EasEventAdapter::NoteSum("abc"));
+    EXPECT_NE(EasEventAdapter::NoteSum("abc"), EasEventAdapter::NoteSum("abd"));
+    EXPECT_NE(EasEventAdapter::NoteSum("ab c"), EasEventAdapter::NoteSum("a bc"));
+    EXPECT_NE(EasEventAdapter::NoteSum("abc"), EasEventAdapter::NoteSum("ab"));
+    // The app's editor gives a note back with other line ends and spacing.
+    EXPECT_EQ(EasEventAdapter::NoteSum("Agenda\r\n\r\n  Join:  here\r\n"),
+              EasEventAdapter::NoteSum("Agenda\n\nJoin:\xC2\xA0here"));
+    EXPECT_EQ(EasEventAdapter::NoteSum(""), EasEventAdapter::NoteSum(" \r\n\t"));
+    EXPECT_NE(EasEventAdapter::NoteSum("a"), EasEventAdapter::NoteSum("\xC2"));
 }
 
 // A location the user removed has to be said: left out, the server keeps it.
