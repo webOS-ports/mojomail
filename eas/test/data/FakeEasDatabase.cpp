@@ -135,7 +135,7 @@ FakeEasDatabase::RevSetMap FakeEasDatabase::RevSets(const std::string& kind)
 	const char* props = "";
 	if (kind == "com.palm.calendarevent.eas:1") {
 		name = "upsyncRev";
-		props = "_del subject location dtstart dtend allDay note";
+		props = "_del subject location dtstart dtend allDay note alarm";
 	} else if (kind == "com.palm.contact.eas:1") {
 		name = "upsyncRev";
 		props = "_del name nickname phoneNumbers emails addresses note organizations";

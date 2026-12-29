@@ -38,6 +38,8 @@ public:
     // Database kind
     static const char* const EAS_EVENT_KIND;
     static const char* const SERVER_ID;
+    // The checksum of the note as the server sent it (see NoteSum()).
+    static const char* const NOTE_SUM;
 
     /**
      * Parse EAS ApplicationData into calendar event database object
@@ -57,6 +59,19 @@ public:
      */
     static void EncodeToWbxml(const MojObject& dbObj, class WbxmlEncoder& encoder,
                               double protocolVersion, bool isAdd);
+
+    /**
+     * The text of an HTML body: what is between the tags, a line per block
+     * element, links as Label<url> (the form of Exchange's own conversion to
+     * plain text), character references decoded.
+     */
+    static std::string HtmlToText(const std::string& html);
+
+    /**
+     * A checksum of a note's words (white space does not count), kept next
+     * to the note when it comes from the server.
+     */
+    static std::string NoteSum(const std::string& note);
 
 private:
     /**
