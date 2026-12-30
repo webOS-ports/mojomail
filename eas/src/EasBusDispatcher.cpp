@@ -34,7 +34,9 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <strings.h>
+#include <unistd.h>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 MojLogger EasBusDispatcher::s_log("com.palm.eas.dispatcher");
@@ -1045,11 +1047,20 @@ std::string AttExtFromMime(const std::string& mimeIn)
     return "bin";
 }
 
+// The most an attachment may be: the largest message Exchange Online takes is
+// 150 MB. A server that keeps sending is stopped here, before the disk is full.
+const MojUInt64 kMaxAttachmentBytes = 150ULL * 1024 * 1024;
+
 // Drives the asynchronous downloadAttachment flow for one request:
-//   db get email -> find part by _id -> ItemOperations Fetch (synchronous) ->
-//   write bytes to disk -> db merge (persist part.path) -> reply with the path.
+//   db get email -> find part by _id -> ItemOperations Fetch, a range at a
+//   time (FetchCommand has why), each written to a temporary file as it comes
+//   -> rename to the attachment's name -> db merge (persist part.path) ->
+//   reply with the path.
+// A caller that subscribed gets a reply after each range, with the bytes so
+// far and the size the server gave.
 // Refcounted (MojSignalHandler) and keeps itself alive via m_self across the
-// async db round trips; m_self is cleared once the final reply has been sent.
+// async db round trips and transfers; m_self is cleared once the final reply
+// has been sent.
 class AttachmentDownloadOp : public MojSignalHandler
 {
 public:
@@ -1071,9 +1082,11 @@ public:
         , m_subscribe(subscribe)
         , m_root(root)
         , m_log(log)
+        , m_file(NULL)
+        , m_bytes(0)
         , m_getSlot(this, &AttachmentDownloadOp::GetEmailResponse)
         , m_mergeSlot(this, &AttachmentDownloadOp::MergeResponse)
-        , m_bytes(0)
+        , m_fetchSlot(this, &AttachmentDownloadOp::FetchDone)
     {
     }
 
@@ -1150,62 +1163,101 @@ private:
             return MojErrNone;
         }
 
-        // ItemOperations Fetch is synchronous (curl blocks); results are ready
-        // when Run() returns.
-        MojRefCountedPtr<FetchCommand> fetch(new FetchCommand(*m_client, fileRef));
-        fetch->Run();
+        // The transfers run on a worker thread: FetchDone() has each range.
+        m_fetch.reset(new FetchCommand(*m_client, fileRef));
+        RequestRange();
+        return MojErrNone;
+    }
 
+    // Ask for the bytes that follow the ones already written. Nothing may be
+    // done after this returns: a request that cannot even be made fails from
+    // within Run(), and that ends the operation.
+    void RequestRange()
+    {
+        if (m_client->IsStopped()) {
+            // The account was deleted or disabled meanwhile.
+            Fail("Account is no longer in service");
+            return;
+        }
+        // The command outlives its own Run(), whatever that leads to.
+        MojRefCountedPtr<FetchCommand> fetch = m_fetch;
+        fetch->NextRange(m_bytes);
+        // Each time: a signal that fired has let go of its slots.
+        fetch->Completed(m_fetchSlot);
+        fetch->Run();
+    }
+
+    MojErr FetchDone(FetchCommand* fetch)
+    {
         if (!fetch->Succeeded()) {
-            ReplyError(MojErrInternal,
-                       fetch->GetErrorText().empty() ? std::string("Attachment fetch failed")
-                                                     : fetch->GetErrorText());
+            Fail(fetch->GetErrorText().empty() ? std::string("Attachment fetch failed")
+                                               : fetch->GetErrorText());
+            return MojErrNone;
+        }
+
+        // The data has to be the bytes that come next. A server that says
+        // nothing about a range has sent the whole attachment, which can only
+        // be the first answer.
+        if (fetch->HasRange() ? fetch->GetRangeStart() != m_bytes : m_bytes != 0) {
+            Fail("Fetch answered with another range than the one asked for");
             return MojErrNone;
         }
 
         const std::vector<unsigned char>& data = fetch->GetData();
-        m_bytes = data.size();
-        if (!fetch->GetContentType().empty()) {
-            m_mimeType = fetch->GetContentType();
-        }
-
-        // Write bytes to /var/lib/mojomail-eas/bodies/<accountId>/att_<id>_<part>.<ext>
-        MojString accIdStr;
-        m_accountId.stringValue(accIdStr);
-        std::string serverId = GetStr(m_email, "serverId");
-        if (serverId.empty()) {
-            MojString emailIdStr;
-            m_emailId.stringValue(emailIdStr);
-            serverId = std::string(emailIdStr.data(), emailIdStr.length());
-        }
-
-        std::string dir = m_root + "/" +
-                          AttSanitize(std::string(accIdStr.data(), accIdStr.length()));
-        AttMakeDirs(dir);
-
-        std::string ext = AttExtFromMime(m_mimeType);
-        m_path = dir + "/att_" + AttSanitize(serverId) + "_" +
-                 AttSanitize(m_partId) + "." + ext;
-
-        FILE* f = fopen(m_path.c_str(), "wb");
-        if (!f) {
-            ReplyError(MojErrInternal, "Failed to open attachment file for writing");
+        if ((fetch->HasTotal() && fetch->GetTotal() > kMaxAttachmentBytes)
+            || data.size() > kMaxAttachmentBytes - m_bytes) {
+            Fail("Attachment is too large");
             return MojErrNone;
         }
-        if (!data.empty()) {
-            fwrite(&data[0], 1, data.size(), f);
+
+        if (!m_file && !OpenFile(fetch->GetContentType())) {
+            Fail("Failed to open attachment file for writing");
+            return MojErrNone;
         }
-        fclose(f);
+        if (fwrite(&data[0], 1, data.size(), m_file) != data.size()) {
+            Fail("Failed to write attachment file");
+            return MojErrNone;
+        }
+        m_bytes += data.size();
+
+        // Is that all? The server's total says so; without one, a range that
+        // came back shorter than asked for was the last.
+        bool complete;
+        if (!fetch->HasRange()) {
+            complete = true;
+        } else if (fetch->HasTotal()) {
+            complete = m_bytes >= fetch->GetTotal();
+        } else {
+            complete = data.size() < fetch->GetLength();
+        }
 
         // Interim progress (only for a subscribed caller).
         if (m_subscribe) {
             MojObject progress;
             progress.putBool("returnValue", true);
             progress.putInt("bytesDownloaded", static_cast<MojInt64>(m_bytes));
-            progress.putInt("totalBytes", static_cast<MojInt64>(m_bytes));
+            progress.putInt("totalBytes", static_cast<MojInt64>(
+                !complete && fetch->HasTotal() ? fetch->GetTotal() : m_bytes));
             m_msg->reply(progress);
         }
 
+        if (!complete) {
+            RequestRange();
+            return MojErrNone;
+        }
+
+        // All of it is there: give the file its name.
+        const bool closed = fclose(m_file) == 0;
+        m_file = NULL;
+        if (!closed || rename(m_tempPath.c_str(), m_path.c_str()) != 0) {
+            Fail("Failed to write attachment file");
+            return MojErrNone;
+        }
+        m_tempPath.clear();
+
         // Persist the downloaded path onto the matching part, then reply.
+        MojObject parts;
+        m_email.get("parts", parts);
         MojObject newParts;
         for (MojObject::ConstArrayIterator it = parts.arrayBegin();
              it != parts.arrayEnd(); ++it) {
@@ -1237,6 +1289,75 @@ private:
             ReplyFinal();
         }
         return MojErrNone;
+    }
+
+    // The file the ranges are written to, in the account's directory:
+    //   /var/lib/mojomail-eas/bodies/<accountId>/att_<id>_<part>.<ext>
+    // under a name of its own until it is complete, so that a download that
+    // fails half way leaves nothing that looks like the attachment, and two
+    // downloads of one attachment do not write to one file.
+    bool OpenFile(const std::string& contentType)
+    {
+        if (!contentType.empty()) {
+            m_mimeType = contentType;
+        }
+
+        MojString accIdStr;
+        m_accountId.stringValue(accIdStr);
+        std::string serverId = GetStr(m_email, "serverId");
+        if (serverId.empty()) {
+            MojString emailIdStr;
+            m_emailId.stringValue(emailIdStr);
+            serverId = std::string(emailIdStr.data(), emailIdStr.length());
+        }
+
+        std::string dir = m_root + "/" +
+                          AttSanitize(std::string(accIdStr.data(), accIdStr.length()));
+        AttMakeDirs(dir);
+
+        const std::string stem = dir + "/att_" + AttSanitize(serverId) + "_" +
+                                 AttSanitize(m_partId) + ".";
+        m_path = stem + AttExtFromMime(m_mimeType);
+
+        std::vector<char> temp(stem.begin(), stem.end());
+        const char suffix[] = "part.XXXXXX";
+        temp.insert(temp.end(), suffix, suffix + sizeof(suffix));  // with its NUL
+        const int fd = mkstemp(&temp[0]);
+        if (fd < 0) {
+            return false;
+        }
+        m_tempPath = &temp[0];
+        // mkstemp() makes it private; the attachment is read by the app that
+        // shows it, as the file was before it had a temporary name.
+        if (fchmod(fd, 0644) == 0) {
+            m_file = fdopen(fd, "wb");
+        }
+        if (!m_file) {
+            close(fd);
+            DiscardFile();
+            return false;
+        }
+        return true;
+    }
+
+    // Close and remove the file of a download that did not finish.
+    void DiscardFile()
+    {
+        if (m_file) {
+            fclose(m_file);
+            m_file = NULL;
+        }
+        if (!m_tempPath.empty()) {
+            unlink(m_tempPath.c_str());
+            m_tempPath.clear();
+        }
+    }
+
+    // The download failed: nothing of it stays, and the caller is told.
+    void Fail(const std::string& text)
+    {
+        DiscardFile();
+        ReplyError(MojErrInternal, text);
     }
 
     MojErr MergeResponse(MojObject& response, MojErr errCode)
@@ -1299,13 +1420,17 @@ private:
 
     MojObject                       m_email;
     std::string                     m_mimeType;
-    std::string                     m_path;
-    size_t                          m_bytes;
+    std::string                     m_path;      // the attachment, once complete
+    std::string                     m_tempPath;  // the file while it is written
+    FILE*                           m_file;
+    MojUInt64                       m_bytes;     // written so far
 
+    MojRefCountedPtr<FetchCommand>  m_fetch;
     MojRefCountedPtr<AttachmentDownloadOp> m_self;
 
     MojServiceRequest::ReplySignal::Slot<AttachmentDownloadOp> m_getSlot;
     MojServiceRequest::ReplySignal::Slot<AttachmentDownloadOp> m_mergeSlot;
+    FetchCommand::CompletedSignal::Slot<AttachmentDownloadOp>  m_fetchSlot;
 };
 
 } // namespace

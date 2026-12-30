@@ -23,8 +23,10 @@
 #include "EasBusDispatcher.h"
 #include "client/TestEasClient.h"
 #include "dispatcher/FakeLunaService.h"
+#include <glib.h>
 #include <map>
 #include <string>
+#include <unistd.h>
 
 // EasBusDispatcher as the service runs it, but for the two things a test
 // cannot have: its clients are TestEasClients (their commands are answered by
@@ -93,6 +95,25 @@ public:
 	FakeLunaService						service;
 	MojRefCountedPtr<TestDispatcher>	dispatcher;
 };
+
+// Run the service until condition() holds: for what comes back from a worker
+// thread (a transfer to LoopbackServer), which no Settle() can wait for.
+// False when it does not hold within the time.
+template <class CONDITION>
+bool WaitFor(DispatcherFixture& f, CONDITION condition, int seconds = 8)
+{
+	const gint64 deadline = g_get_monotonic_time() + seconds * G_USEC_PER_SEC;
+	for (;;) {
+		f.Settle();
+		if (condition()) {
+			return true;
+		}
+		if (g_get_monotonic_time() > deadline) {
+			return false;
+		}
+		usleep(5 * 1000);
+	}
+}
 
 // The whole of a file; "" when it cannot be read.
 std::string ReadFile(const std::string& path);

@@ -68,7 +68,8 @@ public:
 protected:
     // HTTP request building
     std::string BuildRequestUrl(const std::string& command);
-    void SetRequestHeaders(std::vector<std::string>& headers);
+    // Virtual for a command that has a header of its own (FetchCommand).
+    virtual void SetRequestHeaders(std::vector<std::string>& headers);
 
     // Response handling
     virtual void HandleHttpResponse(int statusCode,
@@ -156,9 +157,7 @@ protected:
     // dispatch (OnTransferComplete) happen back on the main thread. Takes
     // ownership of `curl` and `ownedHeaders` (both freed on the main thread after
     // completion). Subclasses that build their own handle (e.g. OptionsCommand)
-    // call this instead of curl_easy_perform(). When m_runTransferSync is set the
-    // transfer runs inline on the calling (main) thread instead — see FetchCommand,
-    // whose caller reads the result synchronously right after Run().
+    // call this instead of curl_easy_perform().
     // Virtual for the unit tests, like SendRequest() above: OptionsCommand builds
     // its own handle, and this is where its request would leave for the network.
     virtual void PerformTransferAsync(CURL* curl, struct curl_slist* ownedHeaders);
@@ -182,12 +181,6 @@ protected:
     // Response storage (accessible by subclasses)
     std::vector<unsigned char>  m_responseBody;
     std::vector<std::string>    m_responseHeaders;
-
-    // When true, PerformTransferAsync() runs the transfer inline on the main
-    // thread (legacy synchronous behaviour) instead of on a worker. Only
-    // FetchCommand sets this, because the downloadAttachment flow calls Run() and
-    // reads Succeeded()/GetData() on the very next line. Default false.
-    bool                        m_runTransferSync;
 
 private:
     // CURL callback
