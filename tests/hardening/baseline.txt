@@ -1025,8 +1025,19 @@ cppcheck: eas/src/wbxml/WbxmlParser.cpp: style: Condition '!ParseElement()' is a
 # flawfinder: open()/fopen()/read() on local files (the crash handler's /proc and
 # /tmp dumps in EasMain/EasServiceApp, the attachment/MIME cache files); fixed paths
 # or our own data, not attacker-controlled. Levels 1-2, same idiom the tree uses
-flawfinder: eas/src/EasBusDispatcher.cpp:  [2] (misc) fopen:
 flawfinder: eas/src/EasBusDispatcher.cpp:  [2] (misc) open:
 flawfinder: eas/src/EasServiceApp.cpp:  [2] (misc) open:
 flawfinder: eas/src/commands/SendMailCommand.cpp:  [2] (misc) fopen:
 flawfinder: eas/src/commands/SyncCommand.cpp:  [2] (misc) fopen:
+
+# The attachment download (AttachmentDownloadOp, FetchCommand)
+# false positive: m_fetch is a MojRefCountedPtr assigned from new by the one caller before RequestRange(), and copied; gcc's analyzer does not follow MojRefCountedPtr's assignment and invents the NULL branch
+gcc-fanalyzer-O0: eas/src/EasBusDispatcher.cpp: warning: use of NULL '<unknown>' where non-null expected [CWE-476] [-Wanalyzer-null-argument]
+gcc-fanalyzer-O2: eas/src/EasBusDispatcher.cpp: warning: use of NULL '<unknown>' where non-null expected [CWE-476] [-Wanalyzer-null-argument]
+# false positive: parts[0] of a std::vector that has an element on both ways there (SplitMultipart() returns true only with every part pushed, and there is at least one; else the push_back above); the analyzer does not model std::vector. ASan and valgrind are clean on the tests that go both ways
+gcc-fanalyzer-O0: eas/src/commands/FetchCommand.cpp: warning: dereference of NULL '0' [CWE-476] [-Wanalyzer-null-dereference]
+gcc-fanalyzer-O2: eas/src/commands/FetchCommand.cpp: warning: dereference of NULL '0' [CWE-476] [-Wanalyzer-null-dereference]
+# false positive: fdopen() has taken the descriptor over, m_file closes it; where fdopen() failed it is closed just above
+cppcheck: eas/src/EasBusDispatcher.cpp: error: Resource leak: fd [resourceLeak]
+# flawfinder's note on every mkstemp(): it is the call the note asks for (a file of its own, made with O_EXCL, in the service's own directory)
+flawfinder: eas/src/EasBusDispatcher.cpp:  [2] (tmpfile) mkstemp:

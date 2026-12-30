@@ -332,21 +332,6 @@ void EasNetworkCommand::PerformTransferAsync(CURL* curl, struct curl_slist* owne
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, this);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
 
-    // Synchronous opt-out (FetchCommand): run inline so the caller can read the
-    // result on the next line, preserving the legacy contract. Everything runs on
-    // the main thread here, exactly as before.
-    if (m_runTransferSync) {
-        CURLcode res = curl_easy_perform(curl);
-        long httpCode = 0;
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-        if (ownedHeaders) {
-            curl_slist_free_all(ownedHeaders);
-        }
-        curl_easy_cleanup(curl);
-        OnTransferComplete(res, httpCode);
-        return;
-    }
-
     if (!s_httpPool) {
         // Lazily create the pool on first use (main thread only). exclusive=FALSE
         // lets glib share/reap idle worker threads from its global pool.
@@ -430,7 +415,6 @@ void EasNetworkCommand::ShutdownHttpTransfers()
 
 EasNetworkCommand::EasNetworkCommand(EasClient& client, EasCommandType::Type type, Priority priority)
     : EasCommand(client, type, priority)
-    , m_runTransferSync(false)
     , m_abortTransfer(false)
 {
 }

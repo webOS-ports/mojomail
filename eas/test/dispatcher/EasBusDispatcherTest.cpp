@@ -1204,22 +1204,6 @@ MojRefCountedPtr<TestEasClient> PingOnTheWire(DispatcherFixture& f, LoopbackServ
 	return client;
 }
 
-template <class CONDITION>
-bool WaitFor(DispatcherFixture& f, CONDITION condition, int seconds = 8)
-{
-	const gint64 deadline = g_get_monotonic_time() + seconds * G_USEC_PER_SEC;
-	for (;;) {
-		f.Settle();
-		if (condition()) {
-			return true;
-		}
-		if (g_get_monotonic_time() > deadline) {
-			return false;
-		}
-		usleep(5 * 1000);
-	}
-}
-
 } // namespace
 
 // The account is deleted while its Ping is held by the server. Nothing but

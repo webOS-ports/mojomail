@@ -74,10 +74,12 @@ calls it, `CategoryHandler::invoke()` with the method's name and a payload,
 with `FakeMessage` as the caller's message. Its service is `FakeLunaService`,
 a `MojLunaService` without a bus that keeps the requests made with
 `createRequest()` for the test to answer, and its clients are
-`TestEasClient`s (`CreateClient()` is virtual). The two places where the
-dispatcher runs curl on the calling thread, the validateAccount probe and the
-attachment Fetch, talk to `LoopbackServer`, an HTTP server on 127.0.0.1 inside
-the test; attachments are written under a directory of the test's
+`TestEasClient`s (`CreateClient()` is virtual). The validateAccount probe,
+which the dispatcher runs with curl on the calling thread, and the attachment
+Fetch, whose transfers run on a worker thread, talk to `LoopbackServer`, an
+HTTP server on 127.0.0.1 inside the test; it can keep an answer back
+(`AnswerOnRelease()`), so that a test sees a download between two of its
+ranges. Attachments are written under a directory of the test's
 (`AttachmentRoot()` is virtual).
 
 A client that is taken out of service (`EasClientStopTest.cpp`: `Shutdown()`
@@ -93,7 +95,7 @@ Not driven by any test: SendMail, MoveEmail, DeleteEmail, MeetingResponse and
 GalSearch beyond being queued by their bus methods; exchangeCode's token
 request and validateAccount for an account without a server (both go to
 Microsoft's servers); the curl transfer on the worker threads for any
-command but Ping; and the message body `SyncCommand` writes to a file under
+command but Ping and the attachment Fetch; and the message body `SyncCommand` writes to a file under
 `/var/lib/mojomail-eas`.
 
 Tests that pin a fixed bug:
@@ -216,6 +218,15 @@ Tests that pin a fixed bug:
   refuse every later one
 - `EasDispatcherAttachmentTest.*` (under UBSan): the base64 decoder of the
   attachment Fetch no longer overflows a signed int from the sixth symbol on
+- `EasDispatcherAttachmentTest.AnAttachmentLargerThanARangeIsFetchedARangeAtATime`,
+  `TheBytesOfAMultipartAnswerAreTakenAsTheyAre`,
+  `TheFileHasItsNameOnlyWhenItIsComplete`,
+  `TheServiceGoesOnWhileARangeIsOnItsWay`: an attachment is fetched a range
+  (1 MiB) at a time, as the bytes themselves (`MS-ASAcceptMultiPart`), on a
+  worker thread. It used to be asked for whole, as base64 in one answer, on
+  the service's own thread: Exchange Online refuses that for an attachment of
+  about 8 MB or more (Fetch status 11), and the app showed "Unable to
+  download attachment"
 
 Fixed without a test, as nothing here can drive them yet (there is no SMTP
 or IMAP session mock): SMTP's RCPT TO reply codes, the SMTP reply fields

@@ -20,16 +20,17 @@
 #ifndef LOOPBACKSERVER_H_
 #define LOOPBACKSERVER_H_
 
+#include <condition_variable>
 #include <map>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
-// An HTTP server on 127.0.0.1 inside the test, for the two places of the
-// dispatcher that run curl on the calling thread (the validateAccount probe
-// and the attachment Fetch) and for the transfers a command runs on a worker
-// thread. It gives the answers the test queued, one for each connection, and
+// An HTTP server on 127.0.0.1 inside the test, for the one place of the
+// dispatcher that runs curl on the calling thread (the validateAccount probe)
+// and for the transfers a command runs on a worker thread (a Ping, the
+// ranges of an attachment). It gives the answers the test queued, one for each connection, and
 // keeps what it was asked. Nothing leaves the machine.
 class LoopbackServer
 {
@@ -62,6 +63,12 @@ public:
 	// held, as a server holds a Ping, until the client hangs up (or, so that
 	// a test cannot hang, for ten seconds).
 	void Hold();
+	// As Answer(), but the answer is kept back until Release(): the request
+	// is there (Requests()) and its transfer is still on its way. One
+	// Release() lets one such answer go.
+	void AnswerOnRelease(int status, const std::string& headers = std::string(),
+						 const std::string& body = std::string());
+	void Release();
 	std::vector<Request> Requests();
 	// The held connections the client closed.
 	size_t HungUp();
@@ -76,6 +83,7 @@ private:
 		std::string	headers;
 		std::string	body;
 		bool		hold;
+		bool		gated;
 	};
 
 	void Serve();
@@ -88,6 +96,8 @@ private:
 	size_t				m_nextAnswer;
 	std::vector<Request> m_requests;
 	size_t				m_hungUp;
+	size_t				m_released;
+	std::condition_variable m_releasedOrStopped;
 	bool				m_stop;
 	std::thread			m_thread;
 };

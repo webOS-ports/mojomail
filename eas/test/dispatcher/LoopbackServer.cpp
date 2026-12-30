@@ -85,6 +85,7 @@ LoopbackServer::LoopbackServer()
   m_port(0),
   m_nextAnswer(0),
   m_hungUp(0),
+  m_released(0),
   m_stop(false)
 {
 	// curl must not hand 127.0.0.1 to a proxy the build host has configured.
@@ -103,6 +104,7 @@ LoopbackServer::~LoopbackServer()
 		std::lock_guard<std::mutex> lock(m_mutex);
 		m_stop = true;
 	}
+	m_releasedOrStopped.notify_all();
 	if (m_listen >= 0) {
 		// Wakes the accept() the thread sits in.
 		shutdown(m_listen, SHUT_RDWR);
@@ -138,8 +140,30 @@ void LoopbackServer::Answer(int status, const std::string& headers, const std::s
 	canned.headers = headers;
 	canned.body = body;
 	canned.hold = false;
+	canned.gated = false;
 	std::lock_guard<std::mutex> lock(m_mutex);
 	m_answers.push_back(canned);
+}
+
+void LoopbackServer::AnswerOnRelease(int status, const std::string& headers, const std::string& body)
+{
+	Canned canned;
+	canned.status = status;
+	canned.headers = headers;
+	canned.body = body;
+	canned.hold = false;
+	canned.gated = true;
+	std::lock_guard<std::mutex> lock(m_mutex);
+	m_answers.push_back(canned);
+}
+
+void LoopbackServer::Release()
+{
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		++m_released;
+	}
+	m_releasedOrStopped.notify_all();
 }
 
 void LoopbackServer::Hold()
@@ -147,6 +171,7 @@ void LoopbackServer::Hold()
 	Canned canned;
 	canned.status = 0;
 	canned.hold = true;
+	canned.gated = false;
 	std::lock_guard<std::mutex> lock(m_mutex);
 	m_answers.push_back(canned);
 }
@@ -246,6 +271,7 @@ void LoopbackServer::Handle(int fd)
 	Canned canned;
 	canned.status = 500;
 	canned.hold = false;
+	canned.gated = false;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 		m_requests.push_back(request);
@@ -266,6 +292,17 @@ void LoopbackServer::Handle(int fd)
 				return;
 			}
 		}
+	}
+	if (canned.gated) {
+		// Until the test lets it go, or ends.
+		std::unique_lock<std::mutex> lock(m_mutex);
+		while (m_released == 0 && !m_stop) {
+			m_releasedOrStopped.wait(lock);
+		}
+		if (m_released == 0) {
+			return;
+		}
+		--m_released;
 	}
 	char status[96];
 	snprintf(status, sizeof(status), "HTTP/1.1 %d Test\r\nContent-Length: %lu\r\nConnection: close\r\n",

@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 
 MojLogger FetchCommand::s_log("com.palm.eas.command.fetch");
 
@@ -72,11 +73,55 @@ std::vector<unsigned char> Base64Decode(const std::string& in)
     return out;
 }
 
+// A decimal number and nothing else, as <Total> and the two ends of <Range>
+// are. False for anything a server should not have sent.
+bool ParseNumber(const std::string& text, MojUInt64& value)
+{
+    if (text.empty() || text.length() > 19) {
+        return false;  // 19 digits always fit
+    }
+    MojUInt64 v = 0;
+    for (size_t i = 0; i < text.length(); ++i) {
+        if (text[i] < '0' || text[i] > '9') {
+            return false;
+        }
+        v = v * 10 + static_cast<MojUInt64>(text[i] - '0');
+    }
+    value = v;
+    return true;
+}
+
+// The first byte of "first-last".
+bool ParseRangeStart(const std::string& text, MojUInt64& start)
+{
+    const size_t dash = text.find('-');
+    MojUInt64 last = 0;
+    return dash != std::string::npos
+        && ParseNumber(text.substr(0, dash), start)
+        && ParseNumber(text.substr(dash + 1), last)
+        && last >= start;
+}
+
+// A little endian int32 of a multipart answer's header.
+size_t ReadInt32(const std::vector<unsigned char>& body, size_t at)
+{
+    return static_cast<size_t>(body[at])
+         | (static_cast<size_t>(body[at + 1]) << 8)
+         | (static_cast<size_t>(body[at + 2]) << 16)
+         | (static_cast<size_t>(body[at + 3]) << 24);
+}
+
+// With their lengths: sizeof counts the NUL.
+const char kContentTypeHeader[] = "content-type:";
+const char kMultipartType[] = "application/vnd.ms-sync.multipart";
+
 } // namespace
 
 /**
  * Parses the ItemOperations Fetch response. We only care about one Fetch item:
- * its Status, the airsyncbase:ContentType and the (base64) Data under Properties.
+ * its Status and, under Properties, the Range and Total, the
+ * airsyncbase:ContentType and the data: as (base64) Data, or as the number of
+ * the Part of a multipart answer that has it.
  */
 class FetchCommand::ResponseHandler : public WbxmlContentHandler
 {
@@ -86,9 +131,13 @@ public:
         , m_inResponse(false)
         , m_inFetch(false)
         , m_inProperties(false)
+        , m_badNumber(false)
         , m_currentTag(0)
     {
     }
+
+    // A Range, Total or Part that is not what the protocol says it is.
+    bool BadNumber() const { return m_badNumber; }
 
     void StartElement(EasTagCode::EasTag tag)
     {
@@ -143,6 +192,28 @@ public:
                     m_cmd.m_contentType = text;
                 }
                 break;
+            case EasTagCode::ItemOperations_Range:
+                if (m_inProperties) {
+                    m_cmd.m_hasRange = ParseRangeStart(text, m_cmd.m_rangeStart);
+                    m_badNumber = m_badNumber || !m_cmd.m_hasRange;
+                }
+                break;
+            case EasTagCode::ItemOperations_Total:
+                if (m_inProperties) {
+                    m_cmd.m_hasTotal = ParseNumber(text, m_cmd.m_total);
+                    m_badNumber = m_badNumber || !m_cmd.m_hasTotal;
+                }
+                break;
+            case EasTagCode::ItemOperations_Part:
+                if (m_inProperties) {
+                    MojUInt64 part = 0;
+                    if (ParseNumber(text, part) && part >= 1 && part <= 0xFFFF) {
+                        m_cmd.m_part = static_cast<int>(part);
+                    } else {
+                        m_badNumber = true;
+                    }
+                }
+                break;
             case EasTagCode::ItemOperations_Data:
                 if (m_inProperties) {
                     // Exchange usually encodes Data as a base64 inline string.
@@ -169,35 +240,43 @@ private:
     bool                m_inResponse;
     bool                m_inFetch;
     bool                m_inProperties;
+    bool                m_badNumber;
     EasTagCode::EasTag  m_currentTag;
 };
 
 FetchCommand::FetchCommand(EasClient& client, const std::string& fileReference)
     : EasNetworkCommand(client, EasCommandType::ItemOperations)
     , m_fileReference(fileReference)
+    , m_offset(0)
+    , m_length(kRangeBytes)
     , m_itemOpsStatus(0)
     , m_fetchStatus(0)
+    , m_hasRange(false)
+    , m_rangeStart(0)
+    , m_hasTotal(false)
+    , m_total(0)
+    , m_part(-1)
     , m_success(false)
     , m_finished(false)
     , m_error(MailError::NONE)
     , m_completedSignal(this)
 {
-    // The downloadAttachment flow (EasBusDispatcher::AttachmentDownloadOp) runs
-    // this command directly — fetch->Run() then reads Succeeded()/GetData() on the
-    // next line — so its transfer MUST stay synchronous. Keep it on the main
-    // thread; the ping is what needed to move off it. (This is a short, user-
-    // initiated foreground fetch, not the long-poll that caused the starvation.)
-    m_runTransferSync = true;
 }
 
 FetchCommand::~FetchCommand()
 {
 }
 
+void FetchCommand::NextRange(MojUInt64 offset, size_t length)
+{
+    m_offset = offset;
+    m_length = length > 0 ? length : kRangeBytes;
+}
+
 void FetchCommand::Run()
 {
-    MojLogInfo(s_log, "Running ItemOperations Fetch for FileReference: %s",
-               m_fileReference.c_str());
+    MojLogInfo(s_log, "Running ItemOperations Fetch for FileReference: %s, %zu bytes from %llu",
+               m_fileReference.c_str(), m_length, m_offset);
     m_running = true;
     m_success = false;
     m_finished = false;
@@ -205,12 +284,19 @@ void FetchCommand::Run()
     m_fetchStatus = 0;
     m_contentType.clear();
     m_data.clear();
+    m_hasRange = false;
+    m_rangeStart = 0;
+    m_hasTotal = false;
+    m_total = 0;
+    m_part = -1;
+    m_error = MailError::NONE;
+    m_errorText.clear();
 
     WbxmlEncoder encoder;
     GenerateFetchRequest(encoder);
 
-    // Synchronous (see class comment); HandleHttpResponse() runs inline and sets
-    // the result members before this returns.
+    // The transfer runs on a worker thread; HandleHttpResponse() runs on the
+    // main loop later and fires the completion signal.
     SendRequest(encoder.GetWbxml());
 }
 
@@ -220,20 +306,76 @@ void FetchCommand::GenerateFetchRequest(WbxmlEncoder& encoder)
     //   <Fetch>
     //     <Store>Mailbox</Store>
     //     <airsyncbase:FileReference>...</airsyncbase:FileReference>
+    //     <Options>
+    //       <Range>first-last</Range>
+    //     </Options>
     //   </Fetch>
     // </ItemOperations>
     //
-    // <Options> is optional and only needed for a partial/ranged fetch or a
-    // BodyPreference; for a whole-attachment download it is omitted (an empty
-    // <Options/> container can trip strict server-side schema validation).
+    // The range is in bytes, both ends included. Its end may lie beyond the
+    // attachment's (the server then gives what there is); its start may not.
+    char range[48];
+    snprintf(range, sizeof(range), "%llu-%llu", m_offset, m_offset + m_length - 1);
+
     encoder.StartTag(EasTagCode::ItemOperations_ItemOperations);
     encoder.StartTag(EasTagCode::ItemOperations_Fetch);
 
     encoder.Text(EasTagCode::ItemOperations_Store, std::string("Mailbox"));
     encoder.Text(EasTagCode::AirSyncBase_FileReference, m_fileReference);
+    encoder.StartTag(EasTagCode::ItemOperations_Options);
+    encoder.Text(EasTagCode::ItemOperations_Range, std::string(range));
+    encoder.EndTag(EasTagCode::ItemOperations_Options);
 
     encoder.EndTag(EasTagCode::ItemOperations_Fetch);
     encoder.EndTag(EasTagCode::ItemOperations_ItemOperations);
+}
+
+void FetchCommand::SetRequestHeaders(std::vector<std::string>& headers)
+{
+    EasNetworkCommand::SetRequestHeaders(headers);
+    // The bytes as they are, after the WBXML document, not as base64 in it.
+    headers.push_back("MS-ASAcceptMultiPart: T");
+}
+
+bool FetchCommand::ResponseIsMultipart() const
+{
+    // The last Content-Type counts: the headers of an answer that came after a
+    // "100 Continue" or through a proxy are all in the list.
+    bool multipart = false;
+    const size_t nameLength = sizeof(kContentTypeHeader) - 1;
+    for (size_t i = 0; i < m_responseHeaders.size(); ++i) {
+        const std::string& header = m_responseHeaders[i];
+        if (strncasecmp(header.c_str(), kContentTypeHeader, nameLength) == 0) {
+            size_t value = header.find_first_not_of(" \t", nameLength);
+            multipart = value != std::string::npos
+                && strncasecmp(header.c_str() + value, kMultipartType, sizeof(kMultipartType) - 1) == 0;
+        }
+    }
+    return multipart;
+}
+
+bool FetchCommand::SplitMultipart(const std::vector<unsigned char>& body,
+                                  std::vector<std::pair<size_t, size_t> >& parts) const
+{
+    // The number of parts, then offset and length of each: all from the
+    // server, so nothing is believed that does not lie within the body.
+    if (body.size() < 4) {
+        return false;
+    }
+    const size_t count = ReadInt32(body, 0);
+    if (count < 1 || count > (body.size() - 4) / 8) {
+        return false;
+    }
+    const size_t headerEnd = 4 + count * 8;
+    for (size_t i = 0; i < count; ++i) {
+        const size_t offset = ReadInt32(body, 4 + i * 8);
+        const size_t length = ReadInt32(body, 8 + i * 8);
+        if (offset < headerEnd || offset > body.size() || length > body.size() - offset) {
+            return false;
+        }
+        parts.push_back(std::make_pair(offset, length));
+    }
+    return true;
 }
 
 void FetchCommand::HandleHttpResponse(int statusCode,
@@ -257,16 +399,30 @@ void FetchCommand::HandleHttpResponse(int statusCode,
         return;
     }
 
+    // The WBXML document is the whole body, or the first part of a multipart
+    // one.
+    const bool multipart = ResponseIsMultipart();
+    std::vector<std::pair<size_t, size_t> > parts;
+    if (multipart) {
+        if (!SplitMultipart(body, parts)) {
+            Failure(MailError::INTERNAL_ERROR, "Failed to parse multipart Fetch response");
+            return;
+        }
+    } else {
+        parts.push_back(std::make_pair(static_cast<size_t>(0), body.size()));
+    }
+
     ResponseHandler handler(*this);
     WbxmlParser parser(handler);
-    if (!parser.HandleInput(reinterpret_cast<const char*>(body.data()),
-                            static_cast<unsigned int>(body.size()))) {
+    if (parts[0].second == 0
+        || !parser.HandleInput(reinterpret_cast<const char*>(body.data() + parts[0].first),
+                               static_cast<unsigned int>(parts[0].second))) {
         Failure(MailError::INTERNAL_ERROR, "Failed to parse Fetch response");
         return;
     }
 
-    MojLogInfo(s_log, "Fetch parsed: itemOpsStatus=%d fetchStatus=%d contentType=%s dataBytes=%zu",
-               m_itemOpsStatus, m_fetchStatus, m_contentType.c_str(), m_data.size());
+    MojLogInfo(s_log, "Fetch parsed: itemOpsStatus=%d fetchStatus=%d contentType=%s dataBytes=%zu part=%d",
+               m_itemOpsStatus, m_fetchStatus, m_contentType.c_str(), m_data.size(), m_part);
 
     // ItemOperations status 1 = success at the command level; the per-Fetch
     // status (also 1 for success) is what reports whether this item was found.
@@ -280,6 +436,21 @@ void FetchCommand::HandleHttpResponse(int statusCode,
                  m_itemOpsStatus, m_fetchStatus);
         Failure(MailError::INTERNAL_ERROR, msg);
         return;
+    }
+
+    if (handler.BadNumber()) {
+        Failure(MailError::INTERNAL_ERROR, "Fetch response has a malformed Range, Total or Part");
+        return;
+    }
+
+    if (m_part >= 0) {
+        // <Part>: the data is that part of the body, as it is.
+        if (!multipart || static_cast<size_t>(m_part) >= parts.size()) {
+            Failure(MailError::INTERNAL_ERROR, "Fetch response refers to a part it does not have");
+            return;
+        }
+        const unsigned char* first = body.data() + parts[m_part].first;
+        m_data.assign(first, first + parts[m_part].second);
     }
 
     if (m_data.empty()) {

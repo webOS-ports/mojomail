@@ -21,15 +21,19 @@
 // response, GAL search, attachment download) and for setting an account up
 // (validateAccount and the two OAuth steps).
 //
-// The two places where the dispatcher itself runs curl on the calling thread,
-// the validateAccount probe and the attachment Fetch, are pointed at an HTTP
-// server on 127.0.0.1 inside the test (LoopbackServer).
+// The validateAccount probe, which the dispatcher runs with curl on the
+// calling thread, and the attachment Fetch, whose transfers run on a worker
+// thread, are pointed at an HTTP server on 127.0.0.1 inside the test
+// (LoopbackServer).
 
 #include <gtest/gtest.h>
 #include "EasOAuth.h"
 #include "dispatcher/LoopbackServer.h"
 #include "dispatcher/TestDispatcher.h"
+#include "commands/SyncTestSupport.h"
 #include "wbxml/WbxmlEncoder.h"
+#include <algorithm>
+#include <dirent.h>
 #include <sys/stat.h>
 
 namespace {
@@ -231,8 +235,11 @@ const char* const kEmailReply =
 	"{\"_id\":\"part-2\",\"type\":\"attachment\",\"mimeType\":\"application/pdf; name=report.pdf\","
 	"\"section\":\"5%3a17%3a0\",\"name\":\"report.pdf\"}]}]}";
 
-// The server's answer to ItemOperations Fetch: the data as base64 text.
-std::string FetchReply(const std::string& contentType, const std::string& base64, int fetchStatus = 1)
+// The document of the server's answer to ItemOperations Fetch. The data is
+// base64 text in <Data>, or, with part, the number of the part of a multipart
+// answer that has it. range and total are left out when "".
+std::string FetchDocument(const std::string& contentType, const std::string& base64, int fetchStatus,
+						  const std::string& range, const std::string& total, const std::string& part)
 {
 	WbxmlEncoder encoder;
 	encoder.StartTag(EasTagCode::ItemOperations_ItemOperations);
@@ -245,10 +252,20 @@ std::string FetchReply(const std::string& contentType, const std::string& base64
 	encoder.Text(EasTagCode::AirSyncBase_FileReference, std::string("5%3a17%3a0"));
 	if (fetchStatus == 1) {
 		encoder.StartTag(EasTagCode::ItemOperations_Properties);
+		if (!range.empty()) {
+			encoder.Text(EasTagCode::ItemOperations_Range, range);
+		}
+		if (!total.empty()) {
+			encoder.Text(EasTagCode::ItemOperations_Total, total);
+		}
 		if (!contentType.empty()) {
 			encoder.Text(EasTagCode::AirSyncBase_ContentType, contentType);
 		}
-		encoder.Text(EasTagCode::ItemOperations_Data, base64);
+		if (!part.empty()) {
+			encoder.Text(EasTagCode::ItemOperations_Part, part);
+		} else {
+			encoder.Text(EasTagCode::ItemOperations_Data, base64);
+		}
 		encoder.EndTag(EasTagCode::ItemOperations_Properties);
 	}
 	encoder.EndTag(EasTagCode::ItemOperations_Fetch);
@@ -256,6 +273,64 @@ std::string FetchReply(const std::string& contentType, const std::string& base64
 	encoder.EndTag(EasTagCode::ItemOperations_ItemOperations);
 	const std::vector<unsigned char> wbxml = encoder.GetWbxml();
 	return std::string(wbxml.begin(), wbxml.end());
+}
+
+// The answer in WBXML: the data as base64 text.
+std::string FetchReply(const std::string& contentType, const std::string& base64, int fetchStatus = 1,
+					   const std::string& range = std::string(), const std::string& total = std::string())
+{
+	return FetchDocument(contentType, base64, fetchStatus, range, total, "");
+}
+
+// The header that makes an answer a multipart one.
+const char* const kMultipart = "Content-Type: application/vnd.ms-sync.multipart\r\n";
+
+std::string Int32(size_t value)
+{
+	std::string out;
+	for (int i = 0; i < 4; ++i) {
+		out += static_cast<char>((value >> (8 * i)) & 0xFF);
+	}
+	return out;
+}
+
+// A multipart answer: the document, then the bytes as they are.
+std::string MultipartReply(const std::string& contentType, const std::string& bytes,
+						   const std::string& range, const std::string& total,
+						   const std::string& part = "1")
+{
+	const std::string document = FetchDocument(contentType, "", 1, range, total, part);
+	return Int32(2) + Int32(20) + Int32(document.size()) + Int32(20 + document.size()) + Int32(bytes.size())
+		+ document + bytes;
+}
+
+// The <Range> a request asks for.
+std::string RangeAsked(const LoopbackServer::Request& request)
+{
+	WbxmlNode document;
+	if (!ParseWbxml(std::vector<unsigned char>(request.body.begin(), request.body.end()), document)) {
+		return "(no WBXML)";
+	}
+	const WbxmlNode* options = document.Find(EasTagCode::ItemOperations_Options);
+	return options ? options->Text(EasTagCode::ItemOperations_Range) : "(no Options)";
+}
+
+// The names in a directory, in order.
+std::vector<std::string> Files(const std::string& dir)
+{
+	std::vector<std::string> names;
+	DIR* d = opendir(dir.c_str());
+	if (d) {
+		while (const struct dirent* entry = readdir(d)) {
+			const std::string name = entry->d_name;
+			if (name != "." && name != "..") {
+				names.push_back(name);
+			}
+		}
+		closedir(d);
+	}
+	std::sort(names.begin(), names.end());
+	return names;
 }
 
 // "hello attachment"
@@ -267,14 +342,40 @@ bool Exists(const std::string& path)
 	return stat(path.c_str(), &st) == 0;
 }
 
+// The caller has its last answer: the path, or an error. (A subscriber's
+// progress has neither.)
+bool Answered(const FakeMessagePtr& msg)
+{
+	return msg->Count() > 0 && (msg->Failed() || !StrOf(msg->Last(), "path").empty());
+}
+
 // A download up to the point where the mail has been read from the database:
-// the server is asked next.
+// the server is asked next. The transfers run on a worker thread, so what
+// follows is waited for.
 struct DownloadFixture : public DispatcherFixture
 {
 	explicit DownloadFixture(const char* payload = kDownload)
 	{
 		client = WarmClient("account-1", server.Url());
 		msg = Call("downloadAttachment", payload);
+	}
+
+	// The download is where the test has to do something for it again: it
+	// has sent the merge that stores the path, or the caller has its answer.
+	bool Done(size_t merges = 1)
+	{
+		return WaitFor(*this, [&]() { return service.Count("merge") >= merges || Answered(msg); });
+	}
+	// Give the download its mail and let it run to there.
+	void Fetch(const char* reply = kEmailReply)
+	{
+		service.Reply("get", 0, reply);
+		EXPECT_TRUE(Done()) << "the download does not come to an end";
+	}
+	// The server has been asked this many times.
+	bool Asked(size_t requests)
+	{
+		return WaitFor(*this, [&]() { return server.Requests().size() >= requests; });
 	}
 
 	LoopbackServer					server;
@@ -312,7 +413,7 @@ TEST(EasDispatcherAttachmentTest, TheAttachmentIsFetchedWrittenAndItsPathStored)
 {
 	DownloadFixture f;
 	f.server.Answer(200, "Content-Type: application/vnd.ms-sync.wbxml\r\n", FetchReply("image/png", kData));
-	f.service.Reply("get", 0, kEmailReply);
+	f.Fetch();
 
 	// What the server was asked.
 	const std::vector<LoopbackServer::Request> asked = f.server.Requests();
@@ -324,6 +425,9 @@ TEST(EasDispatcherAttachmentTest, TheAttachmentIsFetchedWrittenAndItsPathStored)
 	EXPECT_EQ("application/vnd.ms-sync.wbxml", asked[0].Header("content-type"));
 	EXPECT_EQ("16.1", asked[0].Header("ms-asprotocolversion"));
 	EXPECT_EQ("policy-9", asked[0].Header("x-ms-policykey"));
+	// The bytes as they are, not as base64, and no more than a range of them.
+	EXPECT_EQ("T", asked[0].Header("ms-asacceptmultipart"));
+	EXPECT_EQ("0-1048575", RangeAsked(asked[0]));
 	WbxmlNode request;
 	ASSERT_TRUE(ParseWbxml(std::vector<unsigned char>(asked[0].body.begin(), asked[0].body.end()), request));
 	EXPECT_EQ(EasTagCode::ItemOperations_ItemOperations, request.tag);
@@ -334,6 +438,7 @@ TEST(EasDispatcherAttachmentTest, TheAttachmentIsFetchedWrittenAndItsPathStored)
 	// extension of the type the server gave.
 	const std::string path = f.root + "/account-1/att_5_17_part-2.png";
 	EXPECT_EQ("hello attachment", ReadFile(path));
+	EXPECT_EQ(std::vector<std::string>(1, "att_5_17_part-2.png"), Files(f.root + "/account-1"));
 
 	// The path goes into the part it belongs to, and into no other.
 	EXPECT_EQ(0u, f.msg->Count());
@@ -363,7 +468,7 @@ TEST(EasDispatcherAttachmentTest, ASubscriberGetsProgressAndThenThePath)
 		DownloadFixture f((std::string("{\"accountId\":\"account-1\",\"emailId\":\"email-1\",\"partId\":\"part-2\","
 									   "\"subscribe\":") + subscribes[i] + "}").c_str());
 		f.server.Answer(200, "", FetchReply("image/png", kData));
-		f.service.Reply("get", 0, kEmailReply);
+		f.Fetch();
 		if (i == 0) {
 			ASSERT_EQ(1u, f.msg->Count());
 			EXPECT_EQ("{\"bytesDownloaded\":16,\"returnValue\":true,\"totalBytes\":16}", ToJson(f.msg->Last()));
@@ -386,7 +491,7 @@ TEST(EasDispatcherAttachmentTest, ThePathIsGivenEvenWhenItCannotBeStored)
 		f.server.Answer(200, "", FetchReply("image/png", kData));
 		if (how == 1) {
 			// The database refuses the merge.
-			f.service.Reply("get", 0, kEmailReply);
+			f.Fetch();
 			EXPECT_EQ(0u, f.msg->Count());
 			f.service.Reply("merge", 0, "{\"returnValue\":false,\"errorCode\":-3962,\"errorText\":\"db: quota exceeded\"}");
 		} else {
@@ -396,7 +501,7 @@ TEST(EasDispatcherAttachmentTest, ThePathIsGivenEvenWhenItCannotBeStored)
 			} else {
 				f.service.FailNextSend();
 			}
-			f.service.Reply("get", 0, kEmailReply);
+			f.Fetch();
 			EXPECT_EQ(0u, f.service.Count("merge"));
 		}
 		ASSERT_EQ(1u, f.msg->Count());
@@ -443,7 +548,7 @@ TEST(EasDispatcherAttachmentTest, TheFileNameComesFromTheMailThePartAndTheType)
 		if (cases[i].partMime) {
 			(void) part.putString("mimeType", cases[i].partMime);
 		}
-		f.service.Reply("get", 0, ("{\"returnValue\":true,\"results\":[{\"_id\":\"email-1\",\"serverId\":\"5:17\","
+		f.Fetch(("{\"returnValue\":true,\"results\":[{\"_id\":\"email-1\",\"serverId\":\"5:17\","
 								   "\"parts\":[" + ToJson(part) + "]}]}").c_str());
 		const std::string expected = f.root + "/account-1/att_5_17_part-2." + cases[i].extension;
 		EXPECT_TRUE(Exists(expected)) << expected;
@@ -456,7 +561,7 @@ TEST(EasDispatcherAttachmentTest, TheFileNameComesFromTheMailThePartAndTheType)
 	{
 		DownloadFixture f;
 		f.server.Answer(200, "", FetchReply("", kData));
-		f.service.Reply("get", 0, "{\"returnValue\":true,\"results\":[{\"_id\":\"email-1\",\"serverId\":\"5:17\","
+		f.Fetch("{\"returnValue\":true,\"results\":[{\"_id\":\"email-1\",\"serverId\":\"5:17\","
 								  "\"parts\":[{\"_id\":\"part-2\",\"section\":\"ref\",\"mimeType\":\"IMAGE/GIF\"}]}]}");
 		EXPECT_TRUE(Exists(f.root + "/account-1/att_5_17_part-2.GIF"));
 	}
@@ -464,7 +569,7 @@ TEST(EasDispatcherAttachmentTest, TheFileNameComesFromTheMailThePartAndTheType)
 	{
 		DownloadFixture f("{\"accountId\":\"account-1\",\"emailId\":\"++Mail/1\",\"partId\":\"../../part\"}");
 		f.server.Answer(200, "", FetchReply("image/png", kData));
-		f.service.Reply("get", 0, "{\"returnValue\":true,\"results\":[{\"_id\":\"++Mail/1\","
+		f.Fetch("{\"returnValue\":true,\"results\":[{\"_id\":\"++Mail/1\","
 								  "\"parts\":[{\"_id\":\"../../part\",\"section\":\"ref\"}]}]}");
 		EXPECT_EQ("hello attachment", ReadFile(f.root + "/account-1/att___Mail_1_.._.._part.png"));
 	}
@@ -472,7 +577,7 @@ TEST(EasDispatcherAttachmentTest, TheFileNameComesFromTheMailThePartAndTheType)
 	{
 		DownloadFixture f("{\"accountId\":\"account-1\",\"emailId\":\"\",\"partId\":\"part-2\"}");
 		f.server.Answer(200, "", FetchReply("image/png", kData));
-		f.service.Reply("get", 0, "{\"returnValue\":true,\"results\":[{\"parts\":[{\"_id\":\"part-2\",\"section\":\"ref\"}]}]}");
+		f.Fetch("{\"returnValue\":true,\"results\":[{\"parts\":[{\"_id\":\"part-2\",\"section\":\"ref\"}]}]}");
 		EXPECT_EQ("hello attachment", ReadFile(f.root + "/account-1/att_att_part-2.png"));
 	}
 }
@@ -482,7 +587,7 @@ TEST(EasDispatcherAttachmentTest, APartIdThatIsANumberIsMatchedAsText)
 {
 	DownloadFixture f("{\"accountId\":\"account-1\",\"emailId\":\"email-1\",\"partId\":7}");
 	f.server.Answer(200, "", FetchReply("image/png", kData));
-	f.service.Reply("get", 0, "{\"returnValue\":true,\"results\":[{\"_id\":\"email-1\",\"serverId\":\"9\","
+	f.Fetch("{\"returnValue\":true,\"results\":[{\"_id\":\"email-1\",\"serverId\":\"9\","
 							  "\"parts\":[{\"_id\":\"7\",\"section\":\"ref\"}]}]}");
 	EXPECT_EQ("hello attachment", ReadFile(f.root + "/account-1/att_9_7.png"));
 }
@@ -515,7 +620,7 @@ TEST(EasDispatcherAttachmentTest, AMailOrPartThatIsNotThereIsAnError)
 	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
 		SCOPED_TRACE(cases[i].reply);
 		DownloadFixture f;
-		f.service.Reply("get", 0, cases[i].reply);
+		f.Fetch(cases[i].reply);
 		ASSERT_EQ(1u, f.msg->Count());
 		EXPECT_TRUE(f.msg->Failed());
 		EXPECT_EQ(cases[i].code, f.msg->ErrorCode());
@@ -554,7 +659,7 @@ TEST(EasDispatcherAttachmentTest, AFetchTheServerRefusesIsAnError)
 		SCOPED_TRACE(cases[i].text);
 		DownloadFixture f;
 		f.server.Answer(cases[i].http, "", cases[i].body);
-		f.service.Reply("get", 0, kEmailReply);
+		f.Fetch();
 		EXPECT_EQ(1u, f.server.Requests().size());
 		ASSERT_EQ(1u, f.msg->Count());
 		EXPECT_TRUE(f.msg->Failed());
@@ -571,6 +676,7 @@ TEST(EasDispatcherAttachmentTest, AServerThatIsNotThereIsAnError)
 	f.WarmClient("account-1", LoopbackServer::ClosedUrl());
 	FakeMessagePtr msg = f.Call("downloadAttachment", kDownload);
 	f.service.Reply("get", 0, kEmailReply);
+	ASSERT_TRUE(WaitFor(f, [&]() { return msg->Count() >= 1; }));
 	ASSERT_EQ(1u, msg->Count());
 	EXPECT_TRUE(msg->Failed());
 	EXPECT_FALSE(msg->ErrorText().empty());
@@ -587,7 +693,7 @@ TEST(EasDispatcherAttachmentTest, AFileThatCannotBeWrittenIsAnError)
 		fclose(file);
 	}
 	f.server.Answer(200, "", FetchReply("image/png", kData));
-	f.service.Reply("get", 0, kEmailReply);
+	f.Fetch();
 	ASSERT_EQ(1u, f.msg->Count());
 	EXPECT_TRUE(f.msg->Failed());
 	EXPECT_EQ("Failed to open attachment file for writing", f.msg->ErrorText());
@@ -624,7 +730,10 @@ TEST(EasDispatcherAttachmentTest, TwoDownloadsRunSideBySide)
 
 	f.service.Reply("get", 1, "{\"returnValue\":true,\"results\":[{\"_id\":\"email-2\",\"serverId\":\"5:18\","
 							  "\"parts\":[{\"_id\":\"part-9\",\"section\":\"ref-9\"}]}]}");
+	// One after the other, so that each gets the answer meant for it.
+	ASSERT_TRUE(f.Done(1));
 	f.service.Reply("get", 0, kEmailReply);
+	ASSERT_TRUE(f.Done(2));
 	f.service.Reply("merge", 1, "{\"returnValue\":true}");
 	f.service.Reply("merge", 0, "{\"returnValue\":true}");
 
@@ -632,6 +741,340 @@ TEST(EasDispatcherAttachmentTest, TwoDownloadsRunSideBySide)
 	EXPECT_EQ(f.root + "/account-1/att_5_18_part-9.txt", StrOf(other->Last(), "path"));
 	EXPECT_EQ("second", ReadFile(f.root + "/account-1/att_5_18_part-9.txt"));
 	EXPECT_EQ("hello attachment", ReadFile(f.root + "/account-1/att_5_17_part-2.png"));
+}
+
+// ---------------------------------------------------------------------------
+// downloadAttachment: an attachment comes a range at a time
+// ---------------------------------------------------------------------------
+
+namespace {
+
+const char* const kSubscribed =
+	"{\"accountId\":\"account-1\",\"emailId\":\"email-1\",\"partId\":\"part-2\",\"subscribe\":true}";
+
+std::string Progress(int bytes, int total)
+{
+	char buf[96];
+	snprintf(buf, sizeof(buf), "{\"bytesDownloaded\":%d,\"returnValue\":true,\"totalBytes\":%d}", bytes, total);
+	return buf;
+}
+
+} // namespace
+
+// A server gives only so much in one answer (Exchange Online refuses a Fetch
+// for more than about 8 MB with status 11), so the next range is asked for
+// until the total the server gave is there. A subscriber sees it grow.
+TEST(EasDispatcherAttachmentTest, AnAttachmentLargerThanARangeIsFetchedARangeAtATime)
+{
+	DownloadFixture f(kSubscribed);
+	f.server.Answer(200, kMultipart, MultipartReply("image/png", "hello ", "0-5", "16"));
+	f.server.Answer(200, kMultipart, MultipartReply("image/png", "attach", "6-11", "16"));
+	f.server.Answer(200, kMultipart, MultipartReply("image/png", "ment", "12-15", "16"));
+	f.Fetch();
+
+	// Each request starts where the bytes so far end.
+	const std::vector<LoopbackServer::Request> asked = f.server.Requests();
+	ASSERT_EQ(3u, asked.size());
+	EXPECT_EQ("0-1048575", RangeAsked(asked[0]));
+	EXPECT_EQ("6-1048581", RangeAsked(asked[1]));
+	EXPECT_EQ("12-1048587", RangeAsked(asked[2]));
+	for (size_t i = 0; i < asked.size(); ++i) {
+		EXPECT_EQ("T", asked[i].Header("ms-asacceptmultipart"));
+		EXPECT_EQ("Bearer token-1", asked[i].Header("authorization"));
+	}
+
+	ASSERT_EQ(3u, f.msg->Count());
+	EXPECT_EQ(Progress(6, 16), ToJson(f.msg->Replies()[0]));
+	EXPECT_EQ(Progress(12, 16), ToJson(f.msg->Replies()[1]));
+	EXPECT_EQ(Progress(16, 16), ToJson(f.msg->Replies()[2]));
+
+	const std::string path = f.root + "/account-1/att_5_17_part-2.png";
+	EXPECT_EQ("hello attachment", ReadFile(path));
+	EXPECT_EQ(std::vector<std::string>(1, "att_5_17_part-2.png"), Files(f.root + "/account-1"));
+
+	ASSERT_EQ(1u, f.service.Count("merge"));
+	f.service.Reply("merge", 0, "{\"returnValue\":true}");
+	ASSERT_EQ(4u, f.msg->Count());
+	EXPECT_EQ("{\"bytesDownloaded\":16,\"path\":\"" + path + "\",\"returnValue\":true,\"totalBytes\":16}",
+			  ToJson(f.msg->Last()));
+}
+
+// The part of a multipart answer is the attachment's bytes, whatever they
+// are: nothing of it is decoded.
+TEST(EasDispatcherAttachmentTest, TheBytesOfAMultipartAnswerAreTakenAsTheyAre)
+{
+	const std::string bytes("\x00\x01\xff=\r\n\x00+/ aGVsbG8=", 19);
+	DownloadFixture f;
+	f.server.Answer(200, "content-type:   Application/VND.ms-sync.multipart; charset=x\r\n",
+					MultipartReply("application/octet-stream", bytes, "0-18", "19"));
+	f.Fetch();
+	EXPECT_EQ(1u, f.server.Requests().size());
+	EXPECT_EQ(bytes, ReadFile(f.root + "/account-1/att_5_17_part-2.octet-stream"));
+}
+
+// A server that does not know MS-ASAcceptMultiPart answers in WBXML, with
+// each range as base64.
+TEST(EasDispatcherAttachmentTest, RangesThatComeAsBase64AreReadToo)
+{
+	DownloadFixture f;
+	f.server.Answer(200, "Content-Type: application/vnd.ms-sync.wbxml\r\n",
+					FetchReply("image/png", "aGVsbG8g", 1, "0-5", "16"));	// "hello "
+	f.server.Answer(200, "", FetchReply("image/png", "YXR0YWNobWVudA==", 1, "6-15", "16"));	// "attachment"
+	f.Fetch();
+	EXPECT_EQ(2u, f.server.Requests().size());
+	EXPECT_EQ("hello attachment", ReadFile(f.root + "/account-1/att_5_17_part-2.png"));
+}
+
+// A server that gives no total: a range that comes back full is followed by
+// the next, one that comes back short was the last.
+TEST(EasDispatcherAttachmentTest, WithoutATotalARangeThatIsShortIsTheLast)
+{
+	DownloadFixture f(kSubscribed);
+	const std::string full(1024 * 1024, 'a');
+	f.server.Answer(200, kMultipart, MultipartReply("text/plain", full, "0-1048575", ""));
+	f.server.Answer(200, kMultipart, MultipartReply("text/plain", "tail", "1048576-1048579", ""));
+	f.Fetch();
+
+	const std::vector<LoopbackServer::Request> asked = f.server.Requests();
+	ASSERT_EQ(2u, asked.size());
+	EXPECT_EQ("1048576-2097151", RangeAsked(asked[1]));
+	EXPECT_EQ(full + "tail", ReadFile(f.root + "/account-1/att_5_17_part-2.txt"));
+	// Without a total the size is what there is so far.
+	ASSERT_EQ(2u, f.msg->Count());
+	EXPECT_EQ(Progress(1048576, 1048576), ToJson(f.msg->Replies()[0]));
+	EXPECT_EQ(Progress(1048580, 1048580), ToJson(f.msg->Replies()[1]));
+}
+
+// While the ranges come the file has a name of its own; the attachment's
+// name is given to a file that is complete.
+TEST(EasDispatcherAttachmentTest, TheFileHasItsNameOnlyWhenItIsComplete)
+{
+	DownloadFixture f;
+	f.server.Answer(200, kMultipart, MultipartReply("image/png", "hello ", "0-5", "16"));
+	f.server.AnswerOnRelease(200, kMultipart, MultipartReply("image/png", "attachment", "6-15", "16"));
+	f.service.Reply("get", 0, kEmailReply);
+	ASSERT_TRUE(f.Asked(2));
+
+	const std::string dir = f.root + "/account-1";
+	const std::vector<std::string> during = Files(dir);
+	ASSERT_EQ(1u, during.size());
+	EXPECT_EQ(0u, during[0].find("att_5_17_part-2.part.")) << during[0];
+	EXPECT_EQ(0u, f.msg->Count());
+	EXPECT_EQ(0u, f.service.Count("merge"));
+
+	f.server.Release();
+	ASSERT_TRUE(f.Done());
+	EXPECT_EQ(std::vector<std::string>(1, "att_5_17_part-2.png"), Files(dir));
+	EXPECT_EQ("hello attachment", ReadFile(dir + "/att_5_17_part-2.png"));
+	// Readable by the app that shows it, as before it had another name first.
+	struct stat st;
+	ASSERT_EQ(0, stat((dir + "/att_5_17_part-2.png").c_str(), &st));
+	EXPECT_EQ(0644u, static_cast<unsigned>(st.st_mode & 0777));
+}
+
+// The transfer is not on the service's own thread: it answers other callers
+// while a range is on its way.
+TEST(EasDispatcherAttachmentTest, TheServiceGoesOnWhileARangeIsOnItsWay)
+{
+	DownloadFixture f;
+	f.server.AnswerOnRelease(200, kMultipart, MultipartReply("image/png", "hello attachment", "0-15", "16"));
+	f.service.Reply("get", 0, kEmailReply);
+	ASSERT_TRUE(f.Asked(1));
+	EXPECT_EQ(0u, f.msg->Count());
+
+	FakeMessagePtr other = f.Call("downloadAttachment", "{\"accountId\":\"account-1\",\"emailId\":\"email-1\"}");
+	ASSERT_EQ(1u, other->Count());
+	EXPECT_EQ("Missing partId", other->ErrorText());
+
+	f.server.Release();
+	ASSERT_TRUE(f.Done());
+	EXPECT_EQ("hello attachment", ReadFile(f.root + "/account-1/att_5_17_part-2.png"));
+}
+
+// A download that fails after its first range leaves no file behind, and the
+// part gets no path.
+TEST(EasDispatcherAttachmentTest, ADownloadThatFailsHalfWayLeavesNothing)
+{
+	struct Case { int http; const char* headers; std::string body; const char* text; };
+	const Case cases[] = {
+		{ 500, "", "", "Fetch failed with HTTP 500" },
+		{ 200, "", FetchReply("", "", 11), "Fetch rejected (ItemOperations status 1, Fetch status 11)" },
+		// Not the bytes that come next.
+		{ 200, kMultipart, MultipartReply("image/png", "ttach", "7-11", "16"),
+		  "Fetch answered with another range than the one asked for" },
+		{ 200, kMultipart, MultipartReply("image/png", "hello ", "0-5", "16"),
+		  "Fetch answered with another range than the one asked for" },
+		// The whole attachment, as a server that knows no ranges would send
+		// it: too late for that.
+		{ 200, "", FetchReply("image/png", kData), "Fetch answered with another range than the one asked for" }
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		SCOPED_TRACE(i);
+		DownloadFixture f(kSubscribed);
+		f.server.Answer(200, kMultipart, MultipartReply("image/png", "hello ", "0-5", "16"));
+		f.server.Answer(cases[i].http, cases[i].headers, cases[i].body);
+		f.Fetch();
+		EXPECT_EQ(2u, f.server.Requests().size());
+		ASSERT_EQ(2u, f.msg->Count());
+		EXPECT_EQ(Progress(6, 16), ToJson(f.msg->Replies()[0]));
+		EXPECT_TRUE(f.msg->Failed());
+		EXPECT_EQ(MojErrInternal, f.msg->ErrorCode());
+		EXPECT_EQ(cases[i].text, f.msg->ErrorText());
+		EXPECT_EQ(0u, f.service.Count("merge"));
+		EXPECT_TRUE(Files(f.root + "/account-1").empty());
+	}
+}
+
+// An account that is disabled or deleted while its attachment comes: the
+// range on its way is the last one asked for.
+TEST(EasDispatcherAttachmentTest, AnAccountTakenOutOfServiceStopsTheDownload)
+{
+	{
+		DownloadFixture f;
+		f.server.Answer(200, kMultipart, MultipartReply("image/png", "hello ", "0-5", "16"));
+		f.server.AnswerOnRelease(200, kMultipart, MultipartReply("image/png", "attach", "6-11", "16"));
+		f.server.Answer(200, kMultipart, MultipartReply("image/png", "ment", "12-15", "16"));
+		f.service.Reply("get", 0, kEmailReply);
+		ASSERT_TRUE(f.Asked(2));
+		f.client->Disable();
+		f.server.Release();
+		ASSERT_TRUE(f.Done());
+		EXPECT_EQ(2u, f.server.Requests().size());
+		ASSERT_EQ(1u, f.msg->Count());
+		EXPECT_TRUE(f.msg->Failed());
+		EXPECT_EQ("Account is no longer in service", f.msg->ErrorText());
+		EXPECT_EQ(0u, f.service.Count("merge"));
+		EXPECT_TRUE(Files(f.root + "/account-1").empty());
+	}
+	// Out of service before the download starts: the server is not asked.
+	{
+		DownloadFixture f;
+		f.client->Disable();
+		f.service.Reply("get", 0, kEmailReply);
+		ASSERT_EQ(1u, f.msg->Count());
+		EXPECT_EQ("Account is no longer in service", f.msg->ErrorText());
+		EXPECT_TRUE(f.server.Requests().empty());
+		EXPECT_FALSE(Exists(f.root + "/account-1"));
+	}
+}
+
+// What a server says about its answer is not believed where it does not
+// fit: the parts of a multipart answer lie within it, a range, a total and a
+// part are numbers, and an attachment has an end.
+TEST(EasDispatcherAttachmentTest, AnAnswerThatIsNotWhatItSaysIsRefused)
+{
+	const std::string document = FetchDocument("image/png", "", 1, "0-15", "16", "1");
+	const std::string bytes = "hello attachment";
+	const char* const kBadMultipart = "Failed to parse multipart Fetch response";
+	const char* const kBadNumber = "Fetch response has a malformed Range, Total or Part";
+	const char* const kNoSuchPart = "Fetch response refers to a part it does not have";
+	struct Case { const char* headers; std::string body; const char* text; };
+	const Case cases[] = {
+		// Shorter than the number of its parts.
+		{ kMultipart, std::string("\x02\x00\x00", 3), kBadMultipart },
+		{ kMultipart, Int32(0) + document, kBadMultipart },
+		// More parts than the body has room to list.
+		{ kMultipart, Int32(0xFFFFFFFF) + Int32(20) + Int32(document.size()) + document, kBadMultipart },
+		{ kMultipart, Int32(3) + Int32(20) + Int32(document.size()) + Int32(20) + Int32(4), kBadMultipart },
+		// A part that starts within the list of parts, or beyond the end.
+		{ kMultipart, Int32(2) + Int32(4) + Int32(8) + Int32(20 + document.size()) + Int32(bytes.size())
+					  + document + bytes, kBadMultipart },
+		{ kMultipart, Int32(2) + Int32(20) + Int32(document.size()) + Int32(20 + document.size() + bytes.size() + 1)
+					  + Int32(0) + document + bytes, kBadMultipart },
+		// A part that is longer than what is left of the body.
+		{ kMultipart, Int32(2) + Int32(20) + Int32(document.size()) + Int32(20 + document.size())
+					  + Int32(bytes.size() + 1) + document + bytes, kBadMultipart },
+		{ kMultipart, Int32(2) + Int32(20) + Int32(document.size()) + Int32(20 + document.size())
+					  + Int32(0xFFFFFFF0) + document + bytes, kBadMultipart },
+		// No document.
+		{ kMultipart, Int32(2) + Int32(20) + Int32(0) + Int32(20) + Int32(bytes.size()) + bytes,
+		  "Failed to parse Fetch response" },
+		// A part that is not there, or is the document itself, and a part in
+		// an answer that has none.
+		{ kMultipart, MultipartReply("image/png", bytes, "0-15", "16", "2"), kNoSuchPart },
+		{ kMultipart, MultipartReply("image/png", bytes, "0-15", "16", "0"), kBadNumber },
+		{ kMultipart, MultipartReply("image/png", bytes, "0-15", "16", "one"), kBadNumber },
+		{ kMultipart, MultipartReply("image/png", bytes, "0-15", "16", "65536"), kBadNumber },
+		{ "", document, kNoSuchPart },
+		// The part is there and empty.
+		{ kMultipart, MultipartReply("image/png", "", "0-15", "16"), "Fetch returned no data" },
+		// Ranges and totals that are none.
+		{ kMultipart, MultipartReply("image/png", bytes, "15", "16"), kBadNumber },
+		{ kMultipart, MultipartReply("image/png", bytes, "-", "16"), kBadNumber },
+		{ kMultipart, MultipartReply("image/png", bytes, "a-b", "16"), kBadNumber },
+		{ kMultipart, MultipartReply("image/png", bytes, "15-0", "16"), kBadNumber },
+		{ kMultipart, MultipartReply("image/png", bytes, "0-99999999999999999999", "16"), kBadNumber },
+		{ kMultipart, MultipartReply("image/png", bytes, "0-15", "16 bytes"), kBadNumber },
+		{ kMultipart, MultipartReply("image/png", bytes, "0-15", "-16"), kBadNumber },
+		// More than any attachment is: 150 MB and a byte.
+		{ kMultipart, MultipartReply("image/png", bytes, "0-15", "157286401"), "Attachment is too large" }
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		SCOPED_TRACE(i);
+		DownloadFixture f;
+		f.server.Answer(200, cases[i].headers, cases[i].body);
+		f.Fetch();
+		EXPECT_EQ(1u, f.server.Requests().size());
+		ASSERT_EQ(1u, f.msg->Count());
+		EXPECT_TRUE(f.msg->Failed());
+		EXPECT_EQ(cases[i].text, f.msg->ErrorText());
+		EXPECT_EQ(0u, f.service.Count("merge"));
+		EXPECT_FALSE(Exists(f.root + "/account-1"));
+	}
+
+	// The largest there is, is taken.
+	DownloadFixture f;
+	f.server.Answer(200, kMultipart, MultipartReply("image/png", bytes, "0-15", "157286400"));
+	f.server.Answer(200, "", FetchReply("", "", 8));
+	f.Fetch();
+	EXPECT_EQ(2u, f.server.Requests().size());
+	EXPECT_EQ("Fetch rejected (ItemOperations status 1, Fetch status 8)", f.msg->ErrorText());
+}
+
+// Two downloads of one attachment at once each write a file of their own
+// while the ranges come, and both end with the attachment.
+TEST(EasDispatcherAttachmentTest, TwoDownloadsOfOneAttachmentDoNotShareAFile)
+{
+	DownloadFixture f;
+	FakeMessagePtr other = f.Call("downloadAttachment", kDownload);
+	ASSERT_EQ(2u, f.service.Count("get"));
+	// Whichever asks first: the two ask for the same.
+	for (int i = 0; i < 2; ++i) {
+		f.server.Answer(200, kMultipart, MultipartReply("image/png", "hello ", "0-5", "16"));
+	}
+	for (int i = 0; i < 2; ++i) {
+		f.server.Answer(200, kMultipart, MultipartReply("image/png", "attachment", "6-15", "16"));
+	}
+	f.service.Reply("get", 0, kEmailReply);
+	f.service.Reply("get", 1, kEmailReply);
+	ASSERT_TRUE(f.Done(2));
+	EXPECT_EQ(4u, f.server.Requests().size());
+	EXPECT_EQ(0u, f.msg->Count());
+	EXPECT_EQ(0u, other->Count());
+	f.service.Reply("merge", 0, "{\"returnValue\":true}");
+	f.service.Reply("merge", 1, "{\"returnValue\":true}");
+
+	const std::string path = f.root + "/account-1/att_5_17_part-2.png";
+	EXPECT_EQ(path, StrOf(f.msg->Last(), "path"));
+	EXPECT_EQ(path, StrOf(other->Last(), "path"));
+	EXPECT_EQ("hello attachment", ReadFile(path));
+	EXPECT_EQ(std::vector<std::string>(1, "att_5_17_part-2.png"), Files(f.root + "/account-1"));
+}
+
+// The file is complete and cannot have the attachment's name.
+TEST(EasDispatcherAttachmentTest, AFileThatCannotBeGivenItsNameIsAnError)
+{
+	DownloadFixture f;
+	// A directory where the attachment would be.
+	ASSERT_EQ(0, mkdir((f.root + "/account-1").c_str(), 0755));
+	ASSERT_EQ(0, mkdir((f.root + "/account-1/att_5_17_part-2.png").c_str(), 0755));
+	f.server.Answer(200, kMultipart, MultipartReply("image/png", "hello attachment", "0-15", "16"));
+	f.Fetch();
+	ASSERT_EQ(1u, f.msg->Count());
+	EXPECT_TRUE(f.msg->Failed());
+	EXPECT_EQ("Failed to write attachment file", f.msg->ErrorText());
+	EXPECT_EQ(0u, f.service.Count("merge"));
+	EXPECT_EQ(std::vector<std::string>(1, "att_5_17_part-2.png"), Files(f.root + "/account-1"));
 }
 
 // The service's own place for them.

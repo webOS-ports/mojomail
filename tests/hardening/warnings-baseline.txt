@@ -156,9 +156,3 @@ eas/src/commands/EasCommand.cpp: comparison of integer expressions of different 
 eas/src/commands/EasCommand.cpp: comparison of integers of different signs: 'int' and 'unsigned long' [-Wsign-compare]
 eas/src/commands/EasCommand.cpp: comparison of integers of different signs: 'int' and 'unsigned int' [-Wsign-compare]
 
-# AttachmentDownloadOp's init list orders a slot before a plain member; init
-# order follows the declaration order regardless, so the effect is nil
-eas/src/EasBusDispatcher.cpp: '{anonymous}::AttachmentDownloadOp::m_mergeSlot' will be initialized after [-Wreorder]
-eas/src/EasBusDispatcher.cpp:   'size_t {anonymous}::AttachmentDownloadOp::m_bytes' [-Wreorder]
-eas/src/EasBusDispatcher.cpp:   when initialized here [-Wreorder]
-eas/src/EasBusDispatcher.cpp: field 'm_mergeSlot' will be initialized after field 'm_bytes' [-Wreorder-ctor]
