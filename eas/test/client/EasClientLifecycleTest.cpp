@@ -217,8 +217,14 @@ TEST(EasClientLifecycleTest, TakingOneClientDownLeavesTheOtherRunning)
 	// answered as before, and with the first of them the database lets go of
 	// the last request the first client made.
 	// (A request that is not answered keeps its caller: the Accounts service
-	// has answered the first client's.)
+	// and the activity manager have answered the first client's.)
 	f.bus.Call("getAccountInfo", 0)->ReplyError(MojErrNotFound, "no such account");
+	for (size_t i = 0; i < f.bus.Calls().size(); ++i) {
+		const BusCallPtr call = f.bus.Calls()[i];
+		if (call->service == "com.palm.activitymanager" && !call->Answered()) {
+			call->Reply("{\"returnValue\":true}");
+		}
+	}
 	f.client.reset();
 	other->options[0]->ReplyVersions("16.1");
 	f.Settle();

@@ -32,7 +32,7 @@ namespace {
 
 const char* const kMethods[] = {
 	"accountCreated", "accountDeleted", "accountUpdated", "accountEnabled", "syncAccount",
-	"syncFolder", "validateAccount", "autoDiscover", "getAuthorizeUrl", "exchangeCode",
+	"accountPreferencesChanged", "syncFolder", "validateAccount", "autoDiscover", "getAuthorizeUrl", "exchangeCode",
 	"downloadAttachment", "moveEmail", "deleteEmail", "sendMail", "meetingResponse", "searchGal",
 	"ping", "status", "createBridgeAccount"
 };
@@ -41,7 +41,7 @@ const size_t kMethodCount = sizeof(kMethods) / sizeof(kMethods[0]);
 // The methods that act on one account.
 const char* const kAccountMethods[] = {
 	"accountCreated", "accountDeleted", "accountUpdated", "accountEnabled", "syncAccount",
-	"syncFolder", "downloadAttachment", "moveEmail", "deleteEmail", "sendMail", "meetingResponse",
+	"accountPreferencesChanged", "syncFolder", "downloadAttachment", "moveEmail", "deleteEmail", "sendMail", "meetingResponse",
 	"searchGal"
 };
 const size_t kAccountMethodCount = sizeof(kAccountMethods) / sizeof(kAccountMethods[0]);
@@ -889,6 +889,67 @@ TEST(EasDispatcherSyncTest, SyncAccountOnARunningClientSyncsItsFolders)
 	EXPECT_EQ(1u, client->syncs.size());
 }
 
+// The scheduled sync of an account on an interval: the activity manager
+// calls syncAccount with the activity, and schedules the next one only when
+// that one has been completed.
+TEST(EasDispatcherSyncTest, AScheduledSyncAccountSyncsAndGivesItsActivityBack)
+{
+	DispatcherFixture f;
+	MojRefCountedPtr<TestEasClient> client = f.WarmClient();
+	EasFolder inbox;
+	inbox.SetId(f.StoreFolder("account-1", "5", "Inbox", EasFolderType::DefaultInbox));
+	inbox.SetServerId("5");
+	inbox.SetType(EasFolderType::DefaultInbox);
+	inbox.SetSyncKey("K1");
+	client->AddFolder(inbox);
+
+	EXPECT_TRUE(f.Call("syncAccount", "{\"accountId\":\"account-1\",\"$activity\":{\"activityId\":93,"
+									  "\"name\":\"EAS scheduled sync\"}}")->Ok());
+	f.Settle();
+	EXPECT_EQ(EasClient::State_Syncing, client->GetState());
+	EXPECT_EQ(1u, client->syncs.size());
+	ASSERT_EQ(1u, f.bus.Count("complete"));
+	MojInt64 id = 0;
+	EXPECT_TRUE(f.bus.Last("complete")->payload.get("activityId", id));
+	EXPECT_EQ(93, id);
+	bool restart = false;
+	EXPECT_TRUE(f.bus.Last("complete")->payload.get("restart", restart) && restart);
+
+	// Asked by anyone else there is no activity to give back, and one that
+	// is not an activity is none.
+	EXPECT_TRUE(f.Call("syncAccount", "{\"accountId\":\"account-1\"}")->Ok());
+	EXPECT_TRUE(f.Call("syncAccount", "{\"accountId\":\"account-1\",\"$activity\":17}")->Ok());
+	EXPECT_TRUE(f.Call("syncAccount", "{\"accountId\":\"account-1\",\"$activity\":{\"name\":\"x\"}}")->Ok());
+	EXPECT_TRUE(f.Call("syncAccount", "{\"accountId\":\"account-1\",\"$activity\":{\"activityId\":\"93\"}}")->Ok());
+	EXPECT_EQ(1u, f.bus.Count("complete"));
+}
+
+// The callback of the watch on the account record's settings.
+TEST(EasDispatcherSyncTest, AccountPreferencesChangedReadsTheSettingsAndGoesByThem)
+{
+	DispatcherFixture f;
+	const MojObject recordId = f.StoreAccount();
+	MojRefCountedPtr<TestEasClient> client = f.WarmClient();
+	const size_t reads = f.db->CallCount("GetAccount");
+
+	f.db->Merge(recordId, "{\"syncFrequencyMins\":30}");
+	FakeMessagePtr msg = f.Call("accountPreferencesChanged", "{\"accountId\":\"account-1\"}");
+	EXPECT_EQ("{\"returnValue\":true}", ToJson(msg->Last()));
+	EXPECT_EQ(reads + 1, f.db->CallCount("GetAccount"));
+	f.Settle();
+	EXPECT_EQ(30, client->GetAccount()->GetSyncFrequency());
+	EXPECT_EQ(1u, msg->Count());
+
+	// For an account the service has no client for yet, one is made and
+	// reads its account; nothing is synced.
+	f.StoreAccount("account-2");
+	EXPECT_TRUE(f.Call("accountPreferencesChanged", "{\"accountId\":\"account-2\"}")->Ok());
+	f.Settle();
+	ASSERT_TRUE(f.HasClient("account-2"));
+	EXPECT_TRUE(f.Client("account-2")->HasAccount());
+	EXPECT_EQ(0u, f.Client("account-2")->CommandsMade());
+}
+
 TEST(EasDispatcherSyncTest, SyncFolderSyncsTheFolderNamed)
 {
 	DispatcherFixture f;
@@ -1189,7 +1250,7 @@ MojRefCountedPtr<TestEasClient> PingOnTheWire(DispatcherFixture& f, LoopbackServ
 {
 	server.Hold();
 	MojRefCountedPtr<TestEasClient> client = f.WarmClient("account-1", server.Url());
-	client->GetAccount()->SetSyncFrequency(0);
+	client->GetAccount()->SetSyncFrequency(EasAccount::SYNC_PUSH);
 	EasFolder inbox;
 	inbox.SetServerId("5");
 	inbox.SetType(EasFolderType::DefaultInbox);

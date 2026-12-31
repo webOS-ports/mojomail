@@ -42,6 +42,14 @@ MojErr DatabaseInterface::GetAccount(Signal::SlotRef slot, const MojObject& acco
 
 MojErr DatabaseInterface::SaveAccount(Signal::SlotRef slot, const MojObject& accountObj)
 {
+    // A record that exists is merged into. A put replaces the whole record,
+    // and this one is not ours alone: the email app keeps the account's
+    // settings in it (sync frequency and window, signature, notifications),
+    // which a put of the fields this service knows wiped at every save.
+    MojObject id;
+    if (accountObj.get("_id", id)) {
+        return m_dbClient.merge(slot, &accountObj, &accountObj + 1);
+    }
     return m_dbClient.put(slot, &accountObj, &accountObj + 1);
 }
 

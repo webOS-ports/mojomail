@@ -20,6 +20,7 @@
 #include "EasBusDispatcher.h"
 #include "EasConfig.h"
 #include "data/DatabaseInterface.h"
+#include "core/MojLogEngine.h"
 
 #include <cstdio>
 
@@ -95,6 +96,15 @@ MojErr EasServiceApp::configure(const MojObject& conf)
 
     err = MojServiceApp::configure(conf);
     MojErrCheck(err);
+
+    // The "log" section of the -c config (the levels in the .service file) is
+    // applied here: db8's MojApp::configure no longer passes it on to the log
+    // engine, so every logger stayed at notice and nothing at info was logged.
+    // Only when there is one: a reconfigure without it would reset the levels.
+    if (conf.contains(_T("log"))) {
+        err = MojLogEngine::instance()->configure(conf, name().data());
+        MojErrCheck(err);
+    }
 
     // Parse EAS-specific configuration
     err = EasConfig::GetConfig().ParseConfig(conf);

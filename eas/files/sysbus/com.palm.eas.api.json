@@ -11,6 +11,7 @@
         "com.palm.eas/accountUpdated",
         "com.palm.eas/accountDeleted",
         "com.palm.eas/syncAccount",
+        "com.palm.eas/accountPreferencesChanged",
         "com.palm.eas/syncFolder",
         "com.palm.eas/createBridgeAccount",
         "com.palm.eas/sendMail",

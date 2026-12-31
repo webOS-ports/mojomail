@@ -151,7 +151,7 @@ MojRefCountedPtr<TestEasClient> DispatcherFixture::WarmClient(const std::string&
 MojRefCountedPtr<TestEasClient> DispatcherFixture::PushingClient(const std::string& accountId)
 {
 	MojRefCountedPtr<TestEasClient> client = WarmClient(accountId);
-	client->GetAccount()->SetSyncFrequency(0);
+	client->GetAccount()->SetSyncFrequency(EasAccount::SYNC_PUSH);
 	EasFolder inbox;
 	inbox.SetServerId("5");
 	inbox.SetDisplayName("Inbox");

@@ -20,8 +20,9 @@
 
 EasAccount::EasAccount()
     : m_tokenExpiry(0)
-    , m_syncFrequency(0)
+    , m_syncFrequency(SYNC_PUSH)
     , m_syncWindow(3)  // 3 days default
+    , m_configRev(0)
     , m_calendarEnabled(true)
     , m_contactsEnabled(true)
     , m_tasksEnabled(true)
@@ -129,6 +130,9 @@ MojErr EasAccount::FromDatabase(const MojObject& obj)
     if (obj.get("syncWindowDays", intVal)) {
         m_syncWindow = static_cast<int>(intVal);
     }
+    if (obj.get("EasConfigRev", intVal)) {
+        m_configRev = intVal;
+    }
 
     // Feature flags - get for bool returns bool directly, no found param
     bool boolVal;
@@ -165,14 +169,13 @@ MojErr EasAccount::ToDatabase(MojObject& obj) const
     MojErrCheck(err);
 
     // IDs
-    if (!m_id.undefined()) {
+    // A record that exists is merged into (DatabaseInterface::SaveAccount()),
+    // so it carries no _rev: what somebody else wrote since it was read is
+    // not a conflict, it is kept.
+    const bool update = !m_id.undefined();
+    if (update) {
         err = obj.put("_id", m_id);
         MojErrCheck(err);
-        // _rev must accompany _id on an update or db8 returns -3960.
-        if (!m_rev.undefined()) {
-            err = obj.put("_rev", m_rev);
-            MojErrCheck(err);
-        }
     }
     if (!m_accountId.undefined()) {
         err = obj.put("accountId", m_accountId);
@@ -207,11 +210,16 @@ MojErr EasAccount::ToDatabase(MojObject& obj) const
     err = obj.putString("folderSyncKey", m_folderSyncKey.c_str());
     MojErrCheck(err);
 
-    // Sync settings
-    err = obj.putInt("syncFrequencyMins", m_syncFrequency);
-    MojErrCheck(err);
-    err = obj.putInt("syncWindowDays", m_syncWindow);
-    MojErrCheck(err);
+    // Sync settings. They are the user's: the email app's Account Settings
+    // write them into the record, and this service only reads them. Written
+    // when the record is created, and never after, so that a save with what
+    // was read earlier cannot take a setting back.
+    if (!update) {
+        err = obj.putInt("syncFrequencyMins", m_syncFrequency);
+        MojErrCheck(err);
+        err = obj.putInt("syncWindowDays", m_syncWindow);
+        MojErrCheck(err);
+    }
 
     // Feature flags
     err = obj.putBool("calendarEnabled", m_calendarEnabled);

@@ -27,6 +27,9 @@
 #include "commands/FolderSyncCommand.h"
 #include "commands/SyncCommand.h"
 #include "commands/PingCommand.h"
+#include "activity/ActivityBuilder.h"
+#include "CommonMacros.h"
+#include "db/MojDbQuery.h"
 
 #include <algorithm>
 #include <string>
@@ -122,6 +125,14 @@ EasClient::EasClient(MojLunaService* service,
     , m_delAccountSlot(this, &EasClient::PurgeResponse)
     , m_loadFoldersSlot(this, &EasClient::LoadFoldersResponse)
     , m_purgeFoldersSlot(this, &EasClient::PurgeFoldersResponse)
+    , m_scheduledSyncMins(kScheduleUnknown)
+    , m_watchedConfigRev(kWatchUnknown)
+    , m_scheduleSlot(this, &EasClient::ScheduleResponse)
+    , m_cancelScheduleSlot(this, &EasClient::ActivityResponse)
+    , m_prefsWatchSlot(this, &EasClient::PreferencesWatchResponse)
+    , m_cancelPrefsWatchSlot(this, &EasClient::ActivityResponse)
+    , m_completeActivitySlot(this, &EasClient::ActivityResponse)
+    , m_preferencesSlot(this, &EasClient::PreferencesResponse)
 {
     // Convert account ID to string for logging
     MojString idStr;
@@ -172,6 +183,12 @@ void EasClient::SetAccount(const boost::shared_ptr<EasAccount>& account)
         // resume it so the OPTIONS/Provision/FolderSync/Sync commands dispatch;
         // nothing else ever resumed it, which left the handshake stalled.
         m_commandManager->Resume();
+
+        // What the account's settings ask of the activity manager.
+        if (!IsStopped()) {
+            UpdateSyncSchedule();
+            UpdatePreferencesWatch();
+        }
 
         if (m_state == State_GettingAccount) {
             // Determine next state based on what we have
@@ -610,15 +627,14 @@ void EasClient::StartPing()
     }
 
     // Honor the account's sync frequency. DirectPush (a held ping connection that
-    // delivers changes in real time) is used only in "push" mode, i.e.
-    // syncFrequencyMins == 0. For a fixed interval or manual sync we must NOT hold
-    // a ping open — the scheduled trigger (the token-bridge daemon, or an
-    // activitymanager activity) drives a periodic syncAccount instead, and the
-    // account simply sits idle between syncs.
-    if (m_account && m_account->GetSyncFrequency() != 0) {
+    // delivers changes in real time) is used only in "push" mode
+    // (EasAccount::IsPush()). For a fixed interval or manual sync we must NOT
+    // hold a ping open: the scheduled sync activity (UpdateSyncSchedule())
+    // calls syncAccount on the interval, a manual account syncs when it is
+    // asked to, and the account simply sits idle between syncs.
+    if (m_account && !m_account->IsPush()) {
         MojLogInfo(m_log,
-                   "Not starting push for %s: sync frequency is %d min (not push); "
-                   "scheduled sync will drive updates",
+                   "Not starting push for %s: sync frequency is %d min (not push)",
                    m_accountIdString.c_str(), m_account->GetSyncFrequency());
         return;
     }
@@ -780,6 +796,14 @@ void EasClient::Halt(State state)
     m_getAccountInfoSlot.cancel();
     m_modifyCapsSlot.cancel();
     m_loadFoldersSlot.cancel();
+    m_preferencesSlot.cancel();
+    // What was asked of the activity manager is asked; its answers are only
+    // noted, and a request that is waited for keeps this client.
+    m_scheduleSlot.cancel();
+    m_cancelScheduleSlot.cancel();
+    m_prefsWatchSlot.cancel();
+    m_cancelPrefsWatchSlot.cancel();
+    m_completeActivitySlot.cancel();
 
     // The commands that wait their turn never get it: fail them, which
     // answers the bus call of one that has one (a searchGal) and takes them
@@ -873,9 +897,313 @@ void EasClient::Enable()
     SyncAccount();
 }
 
+// ---------------------------------------------------------------------------
+// The sync schedule and the watch on the account's settings
+// ---------------------------------------------------------------------------
+
+namespace {
+
+const char* const kActivityManager = "com.palm.activitymanager";
+
+struct SmartInterval {
+    int         minutes;
+    const char* text;
+};
+// "For a smart interval, the interval must be an even multiple of days, 12h,
+// 6h, 3h, 1h, 30m, 15m, 10m, or 5m" (activitymanager).
+const SmartInterval kSmartIntervals[] = {
+    { 5, "5m" }, { 10, "10m" }, { 15, "15m" }, { 30, "30m" }, { 60, "1h" },
+    { 180, "3h" }, { 360, "6h" }, { 720, "12h" }, { 1440, "1d" }
+};
+
+} // namespace
+
+const char* EasClient::ScheduleInterval(int minutes)
+{
+    const size_t count = sizeof(kSmartIntervals) / sizeof(kSmartIntervals[0]);
+    for (size_t i = 0; i < count; ++i) {
+        if (minutes <= kSmartIntervals[i].minutes) {
+            return kSmartIntervals[i].text;
+        }
+    }
+    return kSmartIntervals[count - 1].text;
+}
+
+std::string EasClient::ScheduledSyncName(const std::string& accountId)
+{
+    return "EAS scheduled sync/accountId=\"" + accountId + "\"";
+}
+
+std::string EasClient::PreferencesWatchName(const std::string& accountId)
+{
+    return "EAS preferences watch/accountId=\"" + accountId + "\"";
+}
+
+void EasClient::CancelActivity(MojServiceRequest::ReplySignal::SlotRef slot, const std::string& name)
+{
+    try {
+        MojObject payload;
+        MojErr err = payload.putString("activityName", name.c_str());
+        ErrorToException(err);
+        slot.cancel();
+        SendRequest(slot, kActivityManager, "cancel", payload);
+    } catch (const std::exception& e) {
+        MojLogWarning(m_log, "cancelling activity %s failed: %s", name.c_str(), e.what());
+    }
+}
+
+void EasClient::UpdateSyncSchedule()
+{
+    MojLogTrace(m_log);
+
+    if (!m_account) {
+        return;
+    }
+    const int minutes = m_account->GetSyncIntervalMins();
+    if (minutes == m_scheduledSyncMins) {
+        return;
+    }
+
+    if (minutes == 0) {
+        // Push or manual. There may be a schedule from an earlier setting, or
+        // from before this process started.
+        MojLogInfo(m_log, "No scheduled sync for %s (sync frequency %d)",
+                   m_accountIdString.c_str(), m_account->GetSyncFrequency());
+        m_scheduledSyncMins = 0;
+        m_scheduleSlot.cancel();
+        CancelActivity(m_cancelScheduleSlot, ScheduledSyncName(m_accountIdString));
+        return;
+    }
+
+    const char* const interval = ScheduleInterval(minutes);
+    try {
+        ActivityBuilder ab;
+        ab.SetName(ScheduledSyncName(m_accountIdString).c_str());
+        const std::string description = std::string("Scheduled sync every ") + interval;
+        ab.SetDescription(description.c_str());
+        ab.SetExplicit(true);
+        ab.SetPersist(true);
+        ab.SetImmediate(true, ActivityBuilder::PRIORITY_LOW);
+        ab.SetRequiresInternet(true);
+
+        MojObject schedule;
+        MojErr err = schedule.putString("interval", interval);
+        ErrorToException(err);
+
+        MojObject params;
+        err = params.put("accountId", m_accountId);
+        ErrorToException(err);
+        ab.SetCallback("palm://com.palm.eas/syncAccount", params);
+
+        MojObject activity = ab.GetActivityObject();
+        err = activity.put("schedule", schedule);
+        ErrorToException(err);
+
+        MojObject payload;
+        err = payload.put("activity", activity);
+        ErrorToException(err);
+        err = payload.putBool("start", true);
+        ErrorToException(err);
+        err = payload.putBool("replace", true);
+        ErrorToException(err);
+
+        MojLogInfo(m_log, "Scheduling a sync of %s every %s", m_accountIdString.c_str(), interval);
+        m_scheduledSyncMins = minutes;
+        m_scheduleSlot.cancel();
+        SendRequest(m_scheduleSlot, kActivityManager, "create", payload);
+    } catch (const std::exception& e) {
+        m_scheduledSyncMins = kScheduleUnknown;
+        MojLogError(m_log, "scheduling the sync of %s failed: %s", m_accountIdString.c_str(), e.what());
+    }
+}
+
+MojErr EasClient::ScheduleResponse(MojObject& /*response*/, MojErr errCode)
+{
+    if (errCode != MojErrNone) {
+        // Not scheduled: say so, and ask again the next time the account is set.
+        MojLogError(m_log, "the activity manager refused the scheduled sync of %s: %d",
+                    m_accountIdString.c_str(), (int)errCode);
+        m_scheduledSyncMins = kScheduleUnknown;
+    }
+    return MojErrNone;
+}
+
+void EasClient::UpdatePreferencesWatch()
+{
+    MojLogTrace(m_log);
+
+    if (!m_account) {
+        return;
+    }
+    const MojInt64 rev = m_account->GetConfigRev();
+    if (rev == m_watchedConfigRev) {
+        return;
+    }
+
+    try {
+        ActivityBuilder ab;
+        ab.SetName(PreferencesWatchName(m_accountIdString).c_str());
+        ab.SetDescription("EAS account preferences watch");
+        ab.SetPersist(true);
+        ab.SetForeground(true);
+
+        MojDbQuery trigger;
+        MojErr err = trigger.from("com.palm.eas.account:1");
+        ErrorToException(err);
+        err = trigger.where("accountId", MojDbQuery::OpEq, m_accountId);
+        ErrorToException(err);
+        err = trigger.where("EasConfigRev", MojDbQuery::OpGreaterThan, rev);
+        ErrorToException(err);
+        ab.SetDatabaseWatchTrigger(trigger);
+
+        MojObject params;
+        err = params.put("accountId", m_accountId);
+        ErrorToException(err);
+        ab.SetCallback("palm://com.palm.eas/accountPreferencesChanged", params);
+
+        MojObject payload;
+        err = payload.put("activity", ab.GetActivityObject());
+        ErrorToException(err);
+        err = payload.putBool("start", true);
+        ErrorToException(err);
+        err = payload.putBool("replace", true);
+        ErrorToException(err);
+
+        m_watchedConfigRev = rev;
+        m_prefsWatchSlot.cancel();
+        SendRequest(m_prefsWatchSlot, kActivityManager, "create", payload);
+    } catch (const std::exception& e) {
+        m_watchedConfigRev = kWatchUnknown;
+        MojLogError(m_log, "watching the settings of %s failed: %s", m_accountIdString.c_str(), e.what());
+    }
+}
+
+MojErr EasClient::PreferencesWatchResponse(MojObject& /*response*/, MojErr errCode)
+{
+    if (errCode != MojErrNone) {
+        MojLogError(m_log, "the activity manager refused the settings watch of %s: %d",
+                    m_accountIdString.c_str(), (int)errCode);
+        m_watchedConfigRev = kWatchUnknown;
+    }
+    return MojErrNone;
+}
+
+MojErr EasClient::ActivityResponse(MojObject& /*response*/, MojErr errCode)
+{
+    // A cancel of an activity there is none of is refused, and that is as
+    // good as done.
+    if (errCode != MojErrNone) {
+        MojLogDebug(m_log, "activity manager: %d (account %s)", (int)errCode, m_accountIdString.c_str());
+    }
+    return MojErrNone;
+}
+
+void EasClient::ScheduledSyncStarted(MojInt64 activityId)
+{
+    MojLogTrace(m_log);
+
+    // Given back at once, not when the sync has ended: the activity holds
+    // nothing for the sync (no power lock), and one that is never completed
+    // never comes again.
+    try {
+        MojObject payload;
+        MojErr err = payload.putInt("activityId", activityId);
+        ErrorToException(err);
+        err = payload.putBool("restart", true);
+        ErrorToException(err);
+        m_completeActivitySlot.cancel();
+        SendRequest(m_completeActivitySlot, kActivityManager, "complete", payload);
+    } catch (const std::exception& e) {
+        MojLogError(m_log, "completing the scheduled sync of %s failed: %s",
+                    m_accountIdString.c_str(), e.what());
+    }
+}
+
+void EasClient::PreferencesChanged()
+{
+    MojLogTrace(m_log);
+    MojLogInfo(m_log, "The settings of %s changed", m_accountIdString.c_str());
+
+    if (m_state == State_Shutdown || !m_dbInterface) {
+        return;
+    }
+    if (!m_account) {
+        // Nothing read yet (a client made for this call): the account is read
+        // as for any other request, and SetAccount() goes by its settings.
+        CheckQueue();
+        return;
+    }
+
+    m_preferencesSlot.cancel();
+    MojErr err = m_dbInterface->GetAccount(m_preferencesSlot, m_accountId);
+    if (err != MojErrNone) {
+        MojLogError(m_log, "reading the settings of %s failed: %d", m_accountIdString.c_str(), (int)err);
+    }
+}
+
+MojErr EasClient::PreferencesResponse(MojObject& response, MojErr errCode)
+{
+    MojLogTrace(m_log);
+
+    MojObject results;
+    MojObject record;
+    if (errCode != MojErrNone || !response.get("results", results) || !results.at(0, record)) {
+        MojLogError(m_log, "the settings of %s could not be read: %d", m_accountIdString.c_str(), (int)errCode);
+        return MojErrNone;
+    }
+    if (!m_account || m_state == State_Shutdown) {
+        return MojErrNone;
+    }
+
+    // Only the settings are taken over. The rest of what the client holds
+    // (tokens, keys, the state of the handshake) is newer than the record or
+    // the same.
+    EasAccount stored;
+    stored.FromDatabase(record);
+
+    const bool wasPush = m_account->IsPush();
+    const bool windowChanged = stored.GetSyncWindow() != m_account->GetSyncWindow();
+    MojLogInfo(m_log, "Settings of %s: sync frequency %d -> %d, sync window %d -> %d days",
+               m_accountIdString.c_str(), m_account->GetSyncFrequency(), stored.GetSyncFrequency(),
+               m_account->GetSyncWindow(), stored.GetSyncWindow());
+    m_account->SetSyncFrequency(stored.GetSyncFrequency());
+    m_account->SetSyncWindow(stored.GetSyncWindow());
+    m_account->SetConfigRev(stored.GetConfigRev());
+
+    if (IsStopped()) {
+        // Disabled: the settings are kept for Enable(), which sets the account
+        // again and so brings the activities up to date.
+        return MojErrNone;
+    }
+
+    UpdateSyncSchedule();
+    UpdatePreferencesWatch();
+
+    if (!m_account->IsPush()) {
+        // No push (any more): a Ping that is out is ended.
+        StopPing();
+    }
+    if (m_state == State_Idle) {
+        if (windowChanged) {
+            // The window is the filter of every Sync: with a longer one there
+            // is mail to fetch now. Push, when it is on, starts after it.
+            SyncAccount();
+        } else if (m_account->IsPush() && !wasPush) {
+            StartPing();
+        }
+    }
+    return MojErrNone;
+}
+
 void EasClient::PurgeAccountData()
 {
     MojLogTrace(m_log);
+
+    // The account is gone: nothing is to sync it on a schedule any more, and
+    // there is no record left to watch.
+    CancelActivity(m_cancelScheduleSlot, ScheduledSyncName(m_accountIdString));
+    CancelActivity(m_cancelPrefsWatchSlot, PreferencesWatchName(m_accountIdString));
+    m_scheduledSyncMins = 0;
 
     if (!m_dbInterface) {
         return;

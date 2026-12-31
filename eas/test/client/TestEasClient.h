@@ -299,7 +299,7 @@ public:
 	boost::shared_ptr<EasAccount> NewAccount(const std::string& accessToken = "token-1") const;
 	// The account record as an earlier run left it. Returns its _id.
 	MojObject StoreAccount(const std::string& protocolVersion, const std::string& policyKey,
-						   const std::string& folderSyncKey, int syncFrequencyMins = 0);
+						   const std::string& folderSyncKey, int syncFrequencyMins = EasAccount::SYNC_PUSH);
 	// A folder record of the account. Returns its _id.
 	MojObject StoreFolder(const std::string& serverId, const std::string& name, int type,
 						  const std::string& syncKey = "K1");
@@ -319,7 +319,7 @@ public:
 	void AnswerSyncs(const SyncServer& server = AcceptAll);
 	// A client that is past the handshake without having talked to anyone:
 	// account in hand, the folders known, idle.
-	void MakeIdle(const std::vector<ServerFolder>& folders, int syncFrequencyMins = 0);
+	void MakeIdle(const std::vector<ServerFolder>& folders, int syncFrequencyMins = EasAccount::SYNC_PUSH);
 
 	MojObject							accountId;
 	boost::shared_ptr<FakeEasDatabase>	db;

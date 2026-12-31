@@ -139,6 +139,10 @@ FakeEasDatabase::RevSetMap FakeEasDatabase::RevSets(const std::string& kind)
 	} else if (kind == "com.palm.contact.eas:1") {
 		name = "upsyncRev";
 		props = "_del name nickname phoneNumbers emails addresses note organizations";
+	} else if (kind == "com.palm.eas.account:1") {
+		name = "EasConfigRev";
+		props = "syncFrequencyMins syncWindowDays username domain serverUrl deviceId deviceType "
+				"protocolVersion policyKey calendarEnabled contactsEnabled tasksEnabled";
 	} else if (kind == "com.palm.task.eas:1") {
 		name = "syncRev";
 		props = "categories completed dueDate isReminderSet notes priority sensitivity "
@@ -557,8 +561,11 @@ MojErr FakeEasDatabase::GetAccount(Signal::SlotRef slot, const MojObject& accoun
 MojErr FakeEasDatabase::SaveAccount(Signal::SlotRef slot, const MojObject& accountObj)
 {
 	const std::vector<MojObject> items(1, accountObj);
-	return Queue("SaveAccount", accountObj, slot, [this, items](MojObject& response) {
-		return WriteReply(items, false, response);
+	// As DatabaseInterface: a record that has its _id is merged into.
+	MojObject id;
+	const bool merge = accountObj.get("_id", id);
+	return Queue("SaveAccount", accountObj, slot, [this, items, merge](MojObject& response) {
+		return WriteReply(items, merge, response);
 	});
 }
 

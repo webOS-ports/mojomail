@@ -656,7 +656,7 @@ TEST(EasClientPingTest, APingCancelledBeforeItRanSendsNothing)
 	for (int i = 0; i < 10; ++i) {
 		held.push_back(QueueHeld(f));
 	}
-	f.client->GetAccount()->SetSyncFrequency(0);
+	f.client->GetAccount()->SetSyncFrequency(EasAccount::SYNC_PUSH);
 	f.client->StartPing();
 	ASSERT_EQ(1u, f.client->pings.size());
 	ASSERT_EQ(1, f.client->Pending());

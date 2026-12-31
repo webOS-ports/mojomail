@@ -156,6 +156,27 @@ public:
     void StartPing();
     void StopPing();
 
+    // How often the account syncs is the user's choice, kept in the account
+    // record as syncFrequencyMins (see EasAccount): push, every so many
+    // minutes, or only when asked. For an interval the activity manager is
+    // given an activity that calls syncAccount on it, and another one watches
+    // the record's settings (the kind's EasConfigRev) and calls
+    // accountPreferencesChanged when the email app's Account Settings write
+    // them. Both are kept in step with the account whenever one is set
+    // (SetAccount()), and are taken away with the account (PurgeAccountData()).
+    //
+    // The sync the schedule asked for has been started: the activity is given
+    // back, to come again after the interval.
+    void ScheduledSyncStarted(MojInt64 activityId);
+    // The settings in the record changed: read them, and go by them.
+    void PreferencesChanged();
+    // The interval the activity manager takes for one of that many minutes:
+    // its "smart" intervals are the only ones it has, so anything else is
+    // rounded up to the next of them, and a day is the longest.
+    static const char* ScheduleInterval(int minutes);
+    static std::string ScheduledSyncName(const std::string& accountId);
+    static std::string PreferencesWatchName(const std::string& accountId);
+
     // Account teardown (accountDeleted): delete this account's db8 data — mail,
     // folders and the account record. mojomail-eas owns those kinds, so the
     // Accounts service's own del is permission-denied and the purge must run here.
@@ -299,6 +320,19 @@ protected:
     MojErr GetAccountInfoResponse(MojObject& response, MojErr errCode);
     MojErr ModifyCapabilitiesResponse(MojObject& response, MojErr errCode);
 
+    // Tell the activity manager what the account's settings ask for: the
+    // scheduled sync (made, replaced or cancelled) and the watch on the
+    // settings. Nothing is sent for what it was told already.
+    void UpdateSyncSchedule();
+    void UpdatePreferencesWatch();
+    void CancelActivity(MojServiceRequest::ReplySignal::SlotRef slot, const std::string& name);
+    MojErr ScheduleResponse(MojObject& response, MojErr errCode);
+    MojErr PreferencesWatchResponse(MojObject& response, MojErr errCode);
+    // The answer to a request to the activity manager that nothing waits for.
+    MojErr ActivityResponse(MojObject& response, MojErr errCode);
+    // The record, read again for PreferencesChanged().
+    MojErr PreferencesResponse(MojObject& response, MojErr errCode);
+
     // Shared response handler for PurgeAccountData()'s deletes (logs the deleted
     // count / any error; the teardown is otherwise fire-and-forget).
     MojErr PurgeResponse(MojObject& response, MojErr errCode);
@@ -417,6 +451,23 @@ protected:
 
     MojDbClient::Signal::Slot<EasClient>    m_loadFoldersSlot;
     MojDbClient::Signal::Slot<EasClient>    m_purgeFoldersSlot;
+
+    // What the activity manager was last told. m_scheduledSyncMins: the
+    // interval of the scheduled sync, 0 for none, kScheduleUnknown before the
+    // first time and after a request that failed. m_watchedConfigRev: the
+    // EasConfigRev the preferences watch waits to be passed, kWatchUnknown
+    // likewise.
+    enum { kScheduleUnknown = -1 };
+    enum { kWatchUnknown = -1 };
+    int             m_scheduledSyncMins;
+    MojInt64        m_watchedConfigRev;
+
+    MojServiceRequest::ReplySignal::Slot<EasClient>  m_scheduleSlot;
+    MojServiceRequest::ReplySignal::Slot<EasClient>  m_cancelScheduleSlot;
+    MojServiceRequest::ReplySignal::Slot<EasClient>  m_prefsWatchSlot;
+    MojServiceRequest::ReplySignal::Slot<EasClient>  m_cancelPrefsWatchSlot;
+    MojServiceRequest::ReplySignal::Slot<EasClient>  m_completeActivitySlot;
+    MojDbClient::Signal::Slot<EasClient>    m_preferencesSlot;
 };
 
 #endif /* EASCLIENT_H_ */

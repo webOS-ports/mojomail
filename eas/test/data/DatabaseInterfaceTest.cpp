@@ -370,6 +370,19 @@ TEST_F(DatabaseInterfaceTest, AccountPolicyAndFoldersArePut)
 	EXPECT_EQ(3u, Objects().size());
 }
 
+// The account record is the email app's too: its Account Settings keep the
+// sync frequency, the signature and the notification settings in it. A put
+// replaces a record whole, so one that exists is merged into.
+TEST_F(DatabaseInterfaceTest, AnAccountThatHasItsRecordIsMergedIntoIt)
+{
+	MojObject record;
+	ASSERT_EQ(MojErrNone, record.fromJson("{\"_kind\":\"com.palm.eas.account:1\",\"_id\":\"rec-1\","
+										  "\"accountId\":\"acc-1\"}"));
+	ASSERT_EQ(MojErrNone, db.SaveAccount(Slot(), record));
+	EXPECT_EQ("merge", service.Last().method);
+	EXPECT_EQ(1u, Objects().size());
+}
+
 TEST_F(DatabaseInterfaceTest, ReplyReachesTheCallersSlot)
 {
 	ASSERT_EQ(MojErrNone, db.GetFolderById(handler->m_slot, Str("folder-1")));

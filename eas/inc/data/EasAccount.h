@@ -98,8 +98,21 @@ public:
     void SetFolderSyncKey(const std::string& key) { m_folderSyncKey = key; }
 
     // Sync settings
-    int GetSyncFrequency() const { return m_syncFrequency; }  // Minutes, 0 = push
+    // syncFrequencyMins, as the email app's Account Settings store it and as
+    // the other transports read it (EmailAccount): SYNC_PUSH for "as items
+    // arrive", SYNC_MANUAL for no sync but the ones asked for, and otherwise
+    // the minutes between two syncs.
+    enum { SYNC_PUSH = -1, SYNC_MANUAL = 0 };
+    int GetSyncFrequency() const { return m_syncFrequency; }
     void SetSyncFrequency(int freq) { m_syncFrequency = freq; }
+    bool IsPush() const { return m_syncFrequency < 0; }
+    // The minutes between two scheduled syncs, 0 when there are none.
+    int GetSyncIntervalMins() const { return m_syncFrequency > 0 ? m_syncFrequency : 0; }
+
+    // The record's EasConfigRev: the revision of the last change to one of
+    // the settings in that revSet of the kind (0 when the record has none).
+    long long GetConfigRev() const { return m_configRev; }
+    void SetConfigRev(long long rev) { m_configRev = rev; }
 
     int GetSyncWindow() const { return m_syncWindow; }  // Days of email to sync
     void SetSyncWindow(int window) { m_syncWindow = window; }
@@ -166,6 +179,7 @@ private:
     // Sync settings
     int             m_syncFrequency;
     int             m_syncWindow;
+    long long       m_configRev;
 
     // Feature flags
     bool            m_calendarEnabled;
