@@ -632,7 +632,9 @@ TEST(EasClientCapabilitiesTest, AClientWithoutAnAccountIdAsksNothing)
 // ---------------------------------------------------------------------------
 
 // One record, however often it is saved: the first save creates it, the
-// next ones carry its _id and _rev.
+// next ones carry its _id and are merged into it. They carry no _rev: what
+// somebody else wrote in between (the email app's Account Settings) is kept,
+// not a conflict that fails the save.
 TEST(EasClientSaveTest, EverySaveAfterTheFirstUpdatesTheSameRecord)
 {
 	ClientFixture f;
@@ -655,9 +657,7 @@ TEST(EasClientSaveTest, EverySaveAfterTheFirstUpdatesTheSameRecord)
 	MojObject id;
 	ASSERT_TRUE(second.get("_id", id));
 	EXPECT_EQ(IdStr(f.client->GetAccount()->GetId()), IdStr(id));
-	MojInt64 sentRev = 0;
-	EXPECT_TRUE(second.get("_rev", sentRev));
-	EXPECT_EQ(firstRev, sentRev);
+	EXPECT_FALSE(second.contains("_rev"));
 	EXPECT_EQ("policy-1", StrOf(f.AccountRow(), "policyKey"));
 	EXPECT_GT(f.client->GetAccount()->GetRev().intValue(), firstRev);
 }

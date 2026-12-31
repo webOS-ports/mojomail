@@ -9,6 +9,13 @@
 			"props": [
 				{ "name": "accountId" }
 			]
+		},
+		{
+			"name": "EasConfig",
+			"props": [
+				{ "name": "accountId" },
+				{ "name": "EasConfigRev" }
+			]
 		}
 	],
 	"revSets": [

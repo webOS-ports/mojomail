@@ -134,6 +134,7 @@ TEST(FakeEasDatabaseTest, RevSetsAreThoseOfTheKindFiles)
 	const std::string dir(EAS_KINDS_DIR);
 	EXPECT_EQ(RevSetsInFile(dir + "/com.palm.calendarevent.eas"), RevSetsInFake(kEvent));
 	EXPECT_EQ(RevSetsInFile(dir + "/com.palm.contact.eas"), RevSetsInFake("com.palm.contact.eas:1"));
+	EXPECT_EQ(RevSetsInFile(dir + "/com.palm.eas.account"), RevSetsInFake("com.palm.eas.account:1"));
 	// No kind of ours without a revSet has gained one.
 	EXPECT_EQ("", RevSetsInFile(dir + "/com.palm.email.eas"));
 	EXPECT_EQ("", RevSetsInFile(dir + "/com.palm.folder.eas"));

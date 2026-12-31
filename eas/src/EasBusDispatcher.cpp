@@ -175,6 +175,7 @@ const MojService::CategoryHandler::Method EasBusDispatcher::s_methods[] = {
     { "accountUpdated", (Callback)&EasBusDispatcher::AccountUpdated },
     { "accountEnabled", (Callback)&EasBusDispatcher::AccountEnabled },
     { "syncAccount", (Callback)&EasBusDispatcher::SyncAccount },
+    { "accountPreferencesChanged", (Callback)&EasBusDispatcher::AccountPreferencesChanged },
     { "syncFolder", (Callback)&EasBusDispatcher::SyncFolder },
     { "validateAccount", (Callback)&EasBusDispatcher::ValidateAccount },
     { "autoDiscover", (Callback)&EasBusDispatcher::AutoDiscover },
@@ -742,6 +743,40 @@ MojErr EasBusDispatcher::SyncAccount(MojServiceMessage* msg, MojObject& payload)
 
     MojRefCountedPtr<EasClient> client = GetOrCreateClient(accountId);
     client->SyncAccount();
+
+    // Called by the scheduled sync activity (EasClient::UpdateSyncSchedule()):
+    // the activity manager adds what it is to the payload, and waits for the
+    // activity to be completed before it schedules the next one.
+    // The id is a number; MojObject's own getter would make one of a string.
+    MojObject activity;
+    MojObject activityId;
+    if (payload.get("$activity", activity) && activity.type() == MojObject::TypeObject &&
+        activity.get("activityId", activityId) && activityId.type() == MojObject::TypeInt) {
+        client->ScheduledSyncStarted(activityId.intValue());
+    }
+
+    MojObject reply;
+    reply.putBool("returnValue", true);
+    msg->reply(reply);
+
+    return MojErrNone;
+}
+
+MojErr EasBusDispatcher::AccountPreferencesChanged(MojServiceMessage* msg, MojObject& payload)
+{
+    MojLogTrace(m_log);
+    MojLogInfo(m_log, "AccountPreferencesChanged called");
+
+    MojObject accountId;
+    if (!GetAccountId(payload, accountId)) {
+        msg->replyError(MojErrInvalidArg, "Missing accountId");
+        return MojErrNone;
+    }
+
+    // The callback of the watch on the account record's settings
+    // (EasClient::UpdatePreferencesWatch()): the email app's Account Settings
+    // wrote a sync frequency or a sync window.
+    GetOrCreateClient(accountId)->PreferencesChanged();
 
     MojObject reply;
     reply.putBool("returnValue", true);

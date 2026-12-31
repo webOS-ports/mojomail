@@ -99,6 +99,7 @@ protected:
     MojErr AccountUpdated(MojServiceMessage* msg, MojObject& payload);
     MojErr AccountEnabled(MojServiceMessage* msg, MojObject& payload);
     MojErr SyncAccount(MojServiceMessage* msg, MojObject& payload);
+    MojErr AccountPreferencesChanged(MojServiceMessage* msg, MojObject& payload);
     MojErr SyncFolder(MojServiceMessage* msg, MojObject& payload);
     MojErr ValidateAccount(MojServiceMessage* msg, MojObject& payload);
     MojErr AutoDiscover(MojServiceMessage* msg, MojObject& payload);

@@ -227,6 +227,33 @@ Tests that pin a fixed bug:
   the service's own thread: Exchange Online refuses that for an attachment of
   about 8 MB or more (Fetch status 11), and the app showed "Unable to
   download attachment"
+- `EasClientScheduleTest.AnAccountOnAnIntervalIsSyncedByAnActivity`,
+  `AManualAccountNeitherPushesNorIsScheduled`,
+  `TheScheduledSyncsActivityIsGivenBackToComeAgain`,
+  `EasDispatcherSyncTest.AScheduledSyncAccountSyncsAndGivesItsActivityBack`:
+  the sync frequency of the account record is gone by. Nothing synced an
+  account on its interval (only the token refresh did, about once an hour),
+  and the values were not the ones the email app writes: its push (-1) was
+  taken for "not push" and its manual (0) for push
+- `EasClientScheduleTest.TheSettingsOfTheRecordAreWatched`,
+  `ASettingFromAnIntervalToPushStartsPushAndEndsTheSchedule`,
+  `ASettingFromPushToAnIntervalEndsPushAndSchedules`,
+  `AChangedSyncWindowSyncsTheAccount`,
+  `EasDispatcherSyncTest.AccountPreferencesChangedReadsTheSettingsAndGoesByThem`:
+  a setting changed in the email app's Account Settings takes effect when it
+  is written; the service used to see it at the next token refresh at best
+- `EasClientScheduleTest.ASaveKeepsWhatAccountSettingsWrote`,
+  `DatabaseInterfaceTest.AnAccountThatHasItsRecordIsMergedIntoIt`,
+  `EasClientSaveTest.EverySaveAfterTheFirstUpdatesTheSameRecord`: the
+  account record is merged into, and the sync settings are written only when
+  it is created. It was put whole with the fields the service knows, which
+  wiped the app's settings (signature, notifications) at every save and
+  failed on the record's `_rev` once the app had written to it
+- `EasServiceAppTest.TheLogLevelsOfTheServiceFileAreApplied`: mojomail-eas
+  applies the log levels of its service file, as the other three do. It
+  logged at notice, so a sync left no line in the journal
+- `EasClientScheduleTest.AClientTakenDownWaitsForNoAnswerOfTheActivityManager`:
+  a client that is shut down lets go of its requests to the activity manager
 
 Fixed without a test, as nothing here can drive them yet (there is no SMTP
 or IMAP session mock): SMTP's RCPT TO reply codes, the SMTP reply fields

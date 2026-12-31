@@ -174,15 +174,18 @@ TEST(EasClientShutdownTest, NothingStartsAfterwards)
 	f.MakeIdle(MailboxFolders());
 	f.client->Shutdown();
 	const size_t dbCalls = f.db->Calls().size();
+	// What setting the account asked of the activity manager.
+	const size_t busCalls = f.bus.Calls().size();
 
 	AskForEverything(f);
 	f.client->SeedAccount(f.NewAccount("token-2"));
 	f.client->SeedAccountWithCredentials(f.NewAccount(""));
+	f.client->PreferencesChanged();
 	f.Settle();
 	EXPECT_TRUE(f.client->IsShutdown());
 	EXPECT_EQ(0u, f.client->CommandsMade());
 	EXPECT_EQ(dbCalls, f.db->Calls().size());
-	EXPECT_TRUE(f.bus.Calls().empty());
+	EXPECT_EQ(busCalls, f.bus.Calls().size());
 	EXPECT_EQ("token-1", f.client->GetAccount()->GetAccessToken());
 }
 
